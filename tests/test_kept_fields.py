@@ -80,6 +80,47 @@ def test_a_stale_copy_cannot_wipe_a_live_claim(outbox):
     assert outbox.done(held) is True                # the holder's outcome still lands
 
 
+def meanwhile(monkeypatch, engine, act):
+    """Run `act` once, just after the engine's next read of a document: a worker getting in between a
+    read and the write computed from it."""
+
+    read = engine.collection.find_one
+
+    def find_one(*args, **kwargs):
+        found = read(*args, **kwargs)
+        monkeypatch.setattr(engine.collection, "find_one", read)
+        act()
+
+        return found
+
+    monkeypatch.setattr(engine.collection, "find_one", find_one)
+
+
+def test_a_save_racing_a_worker_cannot_run_the_task_again(tasks, monkeypatch):
+    task = tasks.schedule(tasks("greet", name="Ada"))
+    copy = tasks.get(task.uid)
+    meanwhile(monkeypatch, tasks, tasks.work)      # finished between save()'s read and its write
+
+    copy.save()
+
+    assert tasks.get(task.uid).status == "done"
+    assert tasks.work() is None
+
+
+def test_an_update_racing_a_claim_leaves_the_holder_its_lease(tasks, monkeypatch):
+    task = tasks.schedule(tasks("greet"), utc_now() + timedelta(minutes=5))
+    moved = (utc_now() - timedelta(minutes=1)).replace(microsecond=0)
+    claimed = lambda: tasks.collection.update_one(
+        {"uid": task.uid}, {"$set": {"status": "running", "claimId": "a-worker", "leaseUntil": utc_now() + timedelta(minutes=5)}}
+    )
+    meanwhile(monkeypatch, tasks, claimed)
+
+    updated = tasks.update(task.uid, deadline=moved)
+
+    assert (updated.status, updated.deadline) == ("running", moved)
+    assert updated.leaseUntil > utc_now()           # still held: not handed to the next claim as abandoned
+
+
 def test_save_still_writes_your_fields(taskEngine):
     accounts = taskEngine({"greet": greet}, AccountTask, name="accounts")
     task = accounts.schedule(accounts("greet"), accountId=1)

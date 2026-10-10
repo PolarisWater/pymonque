@@ -341,7 +341,7 @@ and timeouts in `tasks.py`. Small decisions made along the way:
   can be worked twice (use its `uid` as an idempotency key); a task whose worker died shows `running`
   until a worker of its engine claims next.
 
-## Decided, not built yet
+These were decided before they were built, and are built now; kept as written when decided.
 
 ### No task retries; piles hold work that has to happen
 
@@ -493,6 +493,29 @@ included, where no test lock applies.
 - mongomock checks a new partial unique index against the documents already there without its filter;
   `tests/conftest.py` builds it over the documents the filter covers, as MongoDB does.
 
+### After the history review (3.1.0)
+
+A read of the whole history against the original idea — 0.x's class of `@task` methods stored as typed
+calls, schedulers on random intervals — found it kept and sharpened. Two bugs, fixed:
+
+- **`schedule(key=…)` looped forever on another unique index.** Every `DuplicateKeyError` was read as
+  the key being taken; one from a unique index of the user's (`extraIndexes`) found no task holding the
+  key, and retried for good. Now a duplicate MongoDB names as another index's is raised at once, and,
+  where the index is not named (mongomock), the insert is retried `KEY_RETRIES` times — a key's task
+  finishing in between frees the key in one — and the duplicate is then raised.
+- **`save()` of a stale copy could still reopen finished work.** It read the kept fields and wrote them
+  back with `replace_one`, so a worker claiming or finishing the task in between was written over: a
+  done task went back to `pending` and ran again. `update()` had the same window for the lease
+  `_prepare()` derives from a moved deadline, which could hand a task being run to the next claim as
+  abandoned. Both writes now land only while every kept field is as it was read (`_asStored()`, by
+  `$eq`), and read again otherwise; a first `save()` inserts, and a row stored under the key meanwhile
+  is saved over. The scheduler's own rules (`_keepStored()` releasing the claim on a moved deadline)
+  are unchanged, and its `update()` keeps its own write.
+- Two tests in `test_task_keys.py` compared a deadline truncated to the second with one computed again
+  later, and failed on the real server when a second ticked over between them; each now computes it once.
+
+## Decided, not built yet
+
 ### Pinning a task to a task engine
 
 Tasks belong to no engine, so any engine claims any of the app's tasks and only the discipline of
@@ -506,8 +529,9 @@ from what came up in an app using the library: a task may name the engine it run
 
 - **Declared on the task, not as an allow-list on the engine.** A list on the engine binds only that
   engine, so the task could still be scheduled into another; named on the task, one line keeps it out
-  of every engine but its own. `runsOn` takes the declaration itself, as `emitsInto` does, or its name,
-  for a task declared in a mixin where the engine is not in scope; it is resolved and checked in
+  of every engine but its own. `runsOn` takes the declaration itself, as `emitsInto` does, or — unlike
+  `emitsInto`, which refuses a name — its name, for a task declared in a mixin where the engine is not in
+  scope. Open: whether `emitsInto` takes a name too, so the two agree; it is resolved and checked in
   `__init_subclass__`, beside `_refuseLostTargets()`.
 - **Each engine resolves `runs`:** every task, minus those pinned elsewhere, plus those pinned to it.
   Left out — the default — a task runs anywhere, as it does now.
@@ -583,6 +607,24 @@ back — proxies, accounts, API keys, devices. Decided in shape, not built.
   hold–renew–confirm–lost-claim machinery into a base first; writing the second copy and merging later
   is how the two drift. Pools go into `_surface()`; they stay out of `cleanupFinished()`, having no
   history to purge.
+
+## Found reviewing, not decided
+
+From the history review of 3.1.0; none of them is built.
+
+- **A stored task that no longer fits its model is never written off.** `TaskEngine.work()` loads the
+  claimed document before it looks at what the claim found, so a task whose model gained a required
+  field raises after the claim, lapses, and is claimed again every lease, for good. Accepted for
+  schedulers ("a migration is the fix"); for tasks a write-off could work from the raw document.
+- **A pile's `where=` can replace the claim's status filter.** `claim()` merges it over
+  `{"status": {"$in": ["pending", "running"]}}`, so `work(where={"status": …})` could take a finished
+  item once its old lease has passed. `$and` would keep both.
+- **A pile result is not checked before it is written,** unlike a task's (`bson.encode`). `w.done(x)`
+  with `x` the driver cannot store raises out of the block, and the item stays held until its lease
+  lapses, a try spent.
+- **Plain collections are in the fingerprint** (rebuild §5.5), so changing a model that holds no work
+  stops every worker for the deploy. Engines, piles and tasks need the guard; whether your own
+  documents do is worth deciding again.
 
 ## Possible additions
 

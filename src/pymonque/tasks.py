@@ -111,6 +111,10 @@ T = TypeVar("T", bound=Task)
 # what running a task writes back: its outcome, and nothing a user may have changed meanwhile
 OUTCOME_FIELDS = frozenset({"status", "claimedAt", "finishedAt", "executionTime", "result", "error", "activeKey"})
 
+# inserts schedule(key=…) tries before giving up: a key's task finishing between an insert and the read
+# after it frees the key, and the next insert takes it
+KEY_RETRIES = 5
+
 # what schedule() refuses by name, rather than as a field the model lacks
 LIMITS = frozenset({"timeout", "skipAfter"})
 
@@ -381,16 +385,22 @@ class TaskEngine(CollectionEngine[T]):
 
         task.key = task.activeKey = key
 
-        while True:
+        for _ in range(KEY_RETRIES):
             try:
                 return self.insert(task)
-            except DuplicateKeyError:
-                pass
+            except DuplicateKeyError as e:
+                refused = e
+
+                # MongoDB names the index; anything but the key's is the caller's to see
+                pattern = (e.details or {}).get("keyPattern")
+
+                if pattern is not None and "activeKey" not in pattern:
+                    raise
 
             existing = self.collection.find_one({"activeKey": key})
 
             if existing is None:
-                continue    # it finished between the two: the key is free, so this one is queued
+                continue    # it finished between the two, and the key is free; or another unique index refused it
 
             # sooner, if this call asks for sooner; only a waiting task can move
             self.collection.update_one(
@@ -399,6 +409,9 @@ class TaskEngine(CollectionEngine[T]):
             )
 
             return self.get(existing["uid"])
+
+        # without a name for the index (mongomock), a duplicate that never turns out to be the key's is not
+        raise refused
 
     def scheduleFromDistribution(
             self,

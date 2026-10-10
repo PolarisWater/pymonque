@@ -11,6 +11,7 @@ from typing import Annotated, Any, ClassVar, Generic, Iterable, Literal, Mapping
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, PrivateAttr
 from pymongo import IndexModel
 from pymongo.collection import Collection
+from pymongo.errors import DuplicateKeyError
 
 from .exceptions import UnboundDocument
 
@@ -292,6 +293,23 @@ class CollectionEngine(Generic[M]):
 
         return document
 
+    def _asStored(self, raw: Mapping[str, Any]) -> dict[str, Any]:
+        """Matches the row only while its kept fields are as `raw` read them, so a write computed from that
+        read cannot land over a claim, an outcome or a renewal the engine wrote since."""
+
+        labels = (self._storedName(name) for name in self.model._kept)
+
+        # $eq, so a stored value that is a document is compared, not read as operators
+        return {label: {"$eq": raw.get(label)} for label in labels}
+
+    def _storedName(self, name: str) -> str:
+        field = self.model.model_fields.get(name)
+
+        if field is None or not self.model.model_config.get("serialize_by_alias"):
+            return name
+
+        return field.serialization_alias or field.alias or name
+
     def _keepFresh(self, document: M) -> M:
         """Give a document saved for the first time the kept fields a new one starts with — its key
         aside — whatever this copy carries, as if it had been built with none of them."""
@@ -352,22 +370,42 @@ class CollectionEngine(Generic[M]):
         A document that came from here is written over the row it came from, so changing its key
         renames it rather than leaving a copy behind. Over a stored document, the fields the engine
         keeps stay as stored, whatever this copy carries: a copy read before a worker finished cannot
-        put the work back, or wipe the claim holding it.
+        put the work back, or wipe the claim holding it. The write lands only while they are still as
+        read, so a worker claiming or finishing it in between is read again, not written over.
         """
 
-        if self.model._kept:
-            stored = self.collection.find_one({self.keyField: self._rowKey(document)})
+        rowKey = self._rowKey(document)
 
-            if stored is not None:
-                self._keepStored(document, self._load(stored))
-            else:
+        if not self.model._kept:
+            self.collection.replace_one({self.keyField: rowKey}, self._prepare(document).model_dump(), upsert=True)
+
+            return document._bind(self, stored=True)
+
+        while True:
+            stored = self.collection.find_one({self.keyField: rowKey})
+
+            if stored is None:
                 self._keepFresh(document)
 
-        self.collection.replace_one(
-            {self.keyField: self._rowKey(document)},
-            self._prepare(document).model_dump(),
-            upsert=True
-        )
+                try:
+                    self.collection.insert_one(self._prepare(document).model_dump())
+                except DuplicateKeyError:
+                    if not self.exists(rowKey):
+                        raise   # another unique index refused it, not a row stored under this key meanwhile
+
+                    continue    # stored by someone else meanwhile: saved over, as any stored one is
+
+                break
+
+            self._keepStored(document, self._load(stored))
+
+            replaced = self.collection.replace_one(
+                {self.keyField: rowKey, **self._asStored(stored)},
+                self._prepare(document).model_dump(),
+            )
+
+            if replaced.matched_count:
+                break
 
         return document._bind(self, stored=True)
 
@@ -388,19 +426,22 @@ class CollectionEngine(Generic[M]):
         """
 
         self._refuseKept(fields)
-        document = self.get(key)
 
-        if document is None:
-            return None
+        while True:
+            raw = self.collection.find_one({self.keyField: key})
 
-        before = document.model_dump()
-        after = self._prepare(self._assign(document, fields)).model_dump()
-        changed = {name: value for name, value in after.items() if name not in before or before[name] != value}
+            if raw is None:
+                return None
 
-        if changed:
-            self.collection.update_one({self.keyField: key}, {"$set": changed})
+            document = self._load(raw)
+            before = document.model_dump()
+            after = self._prepare(self._assign(document, fields)).model_dump()
+            changed = {name: value for name, value in after.items() if name not in before or before[name] != value}
 
-        return self.get(after[self.keyField])
+            # what _prepare() keeps in step — a waiting task's lease, from its deadline — is right only for
+            # the state it read, so the write lands only while the kept fields are still as read
+            if not changed or self.collection.update_one({self.keyField: key, **self._asStored(raw)}, {"$set": changed}).matched_count:
+                return self.get(after[self.keyField])
 
     def delete(self, key: Any) -> bool:
         return self.collection.delete_one({self.keyField: key}).deleted_count > 0

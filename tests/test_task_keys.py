@@ -6,8 +6,10 @@ import threading
 from datetime import timedelta
 
 import pytest
+from pymongo import IndexModel
+from pymongo.errors import DuplicateKeyError
 
-from pymonque import utc_now
+from pymonque import Task, utc_now
 
 
 def sync(accountId: int) -> str:
@@ -36,21 +38,23 @@ def test_a_key_queues_one_task_however_often_it_is_asked_for(engine):
 def test_asking_sooner_moves_the_waiting_task_up(engine):
     task = engine.schedule(engine("sync", accountId=42), later(60), key="sync-42")
 
-    sooner = engine.schedule(engine("sync", accountId=42), later(5), key="sync-42")
+    soonest = later(5)
+    sooner = engine.schedule(engine("sync", accountId=42), soonest, key="sync-42")
     after = engine.schedule(engine("sync", accountId=42), later(30), key="sync-42")
 
     assert sooner.uid == after.uid == task.uid
-    assert (after.deadline, after.leaseUntil) == (later(5), later(5))      # the soonest asked for, lease with it
+    assert (after.deadline, after.leaseUntil) == (soonest, soonest)      # the soonest asked for, lease with it
 
 
 def test_a_running_task_is_returned_and_left_as_it_is(engine):
-    task = engine.schedule(engine("sync", accountId=42), later(10), key="sync-42")
+    deadline = later(10)
+    task = engine.schedule(engine("sync", accountId=42), deadline, key="sync-42")
     engine.collection.update_one({"uid": task.uid}, {"$set": {"status": "running", "claimId": "a-worker"}})
 
     again = engine.schedule(engine("sync", accountId=42), key="sync-42")        # due now: sooner
 
     assert again.uid == task.uid
-    assert (again.status, again.deadline) == ("running", later(10))
+    assert (again.status, again.deadline) == ("running", deadline)
     assert engine.count() == 1
 
 
@@ -156,3 +160,17 @@ def test_processes_racing_on_a_key_queue_one_task(engine):
         each.join()
 
     assert len(set(uids)) == 1 and engine.count() == 1
+
+
+class AccountTask(Task):
+    accountId: int
+
+
+def test_a_duplicate_on_another_unique_index_is_raised_not_retried(taskEngine):
+    engine = taskEngine({"sync": sync}, AccountTask, name="accounts", extraIndexes=[IndexModel([("accountId", 1)], unique=True)])
+    engine.schedule(engine("sync", accountId=42), accountId=42)
+
+    with pytest.raises(DuplicateKeyError):
+        engine.schedule(engine("sync", accountId=42), accountId=42, key="sync-42")
+
+    assert engine.count() == 1

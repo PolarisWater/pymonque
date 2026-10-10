@@ -251,7 +251,9 @@ The default API never writes them. `update()`, `build()` and `create()` refuse t
 `cancel()` for a task, `done()` / `fail()` / `release()` / `cancel()` for an item, `enabled=` for a
 scheduler. `save()` leaves them as stored, whatever the copy in hand carries, so **a copy read before
 a worker finished cannot put the work back**, rerun a task, or wipe the claim of the worker holding it;
-the rest of the document is written as given. A document saved for the first time starts with the
+the rest of the document is written as given. The write lands only while the kept fields are still as
+`save()` read them, so a worker claiming or finishing it in between is read again rather than written
+over; `update()` writes the same way. A document saved for the first time starts with the
 kept fields a new one would have, its key aside.
 
 Moving a deadline is yours: on a waiting task or a scheduler it moves the lease with it, and on a held
