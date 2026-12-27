@@ -1,403 +1,259 @@
-"""Claims: taking a document to work on, holding it while the work runs, and writing its outcome.
+"""Claims: taking a record to work on, holding it while the work runs, and writing how it ended.
 
-Anything claimable — a task, a pile item, a scheduler — has a `leaseUntil`: when it may be claimed.
-While it waits, that is when it is due; while it is held, the end of the holder's lease. A claim is
-one atomic find_one_and_update on that field, and gives the document a new `claimId`. Only a write
-that still matches the claimId lands, so a holder whose lease lapsed cannot overwrite a cancel, or
-the worker that took the document over.
+A record waits as `pending` until its `leaseUntil`, which is its due time. A claim is one atomic update:
+the record becomes `running` under a new `claimId`, and `leaseUntil` the end of a lease, which is renewed
+for as long as the work runs. How it ended is written only under that claimId, so whoever lost a claim
+writes nothing. The lease of a process that died runs out by itself.
+
+The times are those of the hosts, so their clocks have to agree to well within a lease, as NTP makes them.
 """
 
-from __future__ import annotations
-
 import logging
-import random
 import threading
 import time
-import weakref
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Callable, Iterable, Iterator, Mapping
+from typing import Any, ClassVar, Literal
 
-from pymongo import ReadPreference, ReturnDocument, WriteConcern
-from pymongo.collection import Collection
+import pymongo
+from pydantic import Field
+from pymongo import IndexModel, ReturnDocument
+from pymongo.errors import ConnectionFailure, WriteConcernError
 
-from .documents import utc_now, uuid4str
+from .documents import Part, Stored, UtcDatetime, Where, newUid, utc_now
 
 
 logger = logging.getLogger("pymonque")
 
+# tasks and pile items share these; only a task can be the last three
+Status = Literal["pending", "running", "done", "failed", "canceled", "timeout", "outdated", "incompatible"]
 
-def durable(collection: Collection) -> Collection:
-    """A work collection as claims need it, whatever the app's database was given: writes acknowledged
-    by a majority of the replica set, reads from the primary.
+WORKER_DIED = "its worker stopped renewing the lease: it died, or lost the database for longer than that"
 
-    A claim acknowledged by a primary alone is lost if that primary fails over before replicating it,
-    and two workers then hold the same work; a secondary can show a lease or a status that has since
-    moved. On a single server, majority is that server, and nothing changes.
-    """
-
-    return collection.with_options(write_concern=WriteConcern("majority"), read_preference=ReadPreference.PRIMARY)
+ERROR_LENGTH = 100_000      # characters kept of an error, from its end
 
 
-@dataclass(frozen=True)
-class Claim:
-    """A document as a claim found it, and as the claim left it."""
+class Record(Stored):
+    """Something to be worked on once: a task, or an item on a pile."""
 
-    before: dict[str, Any]
-    after:  dict[str, Any]
+    status:         Status              = "pending"
+    createdAt:      UtcDatetime         = Field(default_factory=utc_now)
+    claimedAt:      UtcDatetime | None  = None
+    finishedAt:     UtcDatetime | None  = None      # set once it has ended, however it did
+    leaseUntil:     UtcDatetime | None  = Field(default_factory=utc_now)    # when it may be claimed: once due, or once a lease ran out
+    claimId:        str | None          = None      # the claim holding it, or the last one that did
+    result:         Any                 = None
+    error:          str | None          = None
 
-    @property
-    def claimId(self) -> str:
-        return self.after["claimId"]
+
+class Keeper:
+    """The thread that keeps what this process holds: its claims, and its place among the live workers. It
+    runs while anything is held."""
+
+    def __init__(self, interval: float):
+        self.interval = interval
+        self.held: dict[str, tuple[threading.Thread, Callable[[], Any]]] = {}       # who holds it, and how to renew it
+        self.abandoned: set[threading.Thread] = set()                               # calls that outlived their timeout
+        self._changed = threading.Condition()
+        self._thread: threading.Thread | None = None
+
+    def hold(self, key: str, renew: Callable[[], Any]):
+        with self._changed:
+            if threading.current_thread() in self.abandoned:
+                return
+
+            if self._thread is None or not self._thread.is_alive():     # it is not in a forked process
+                self._thread = threading.Thread(target=self._loop, name="pymonque-keeper", daemon=True)
+                self._thread.start()
+
+            self.held[key] = (threading.current_thread(), renew)
+
+    def drop(self, *keys: str):
+        with self._changed:
+            for key in keys:
+                self.held.pop(key, None)
+
+            if not self.held:
+                self._changed.notify()
+
+    def abandon(self, thread: threading.Thread) -> int:
+        """Keep nothing for a thread any more. Returns how many such threads still run."""
+
+        with self._changed:
+            self.abandoned = {each for each in (*self.abandoned, thread) if each.is_alive()}
+            self.drop(*[key for key, (holder, _) in self.held.items() if holder is thread])
+
+            return len(self.abandoned)
+
+    def _loop(self):
+        while True:
+            with self._changed:
+                if self.held:
+                    self._changed.wait(self.interval)
+
+                if not self.held:
+                    self._thread = None
+                    return
+
+                held = [renew for _, renew in self.held.values()]
+
+            for renew in held:
+                try:
+                    with pymongo.timeout(self.interval):    # a connection that hangs must not cost the others their leases
+                        renew()
+                except Exception as e:
+                    logger.warning("a lease was not renewed, trying again in %gs: %r", self.interval, e)
 
 
-def claimNext(
-        collection:     Collection,
-        where:          Mapping[str, Any],
-        *,
-        leaseSeconds:   float,
-        fields:         Mapping[str, Any] | None = None,
-        inc:            Mapping[str, int] | None = None,
-        now:            datetime | None = None
-    ) -> Claim | None:
+class Queue[R: Record](Part[R]):
+    """Records waiting to be claimed, in one collection. As set here each is claimed once, which is what a
+    task needs; a pile changes it."""
 
-    """Claim the document matching `where` whose lease ran out first, or return None if none has.
+    _claimable: ClassVar[list[Status]] = ["pending"]
+    _spent: Where = {}                          # which records are given up once their lease has run out: all of them
+    _counted: ClassVar[Mapping[str, Any]] = {}  # what else a claim does to a record
+    _freed: ClassVar[Mapping[str, Any]] = {}    # what else is written when one ends
 
-    The claim sets a new claimId, a lease of `leaseSeconds` from now, and `fields`; `inc` counts
-    something up, such as an item's tries. Both name top-level fields. The document comes back as the
-    claim found it too, so the caller can tell what it took over — a task still `running` was held by
-    a worker that stopped renewing its lease.
-    """
+    def __init__(self, model: type[R], collection: str | None, indexes: Sequence[IndexModel]):
+        super().__init__(model, collection, [IndexModel(["status", "leaseUntil"]), *indexes])
 
-    now = now or utc_now()
-    claimed = {**(fields or {}), "claimId": uuid4str(), "leaseUntil": now + timedelta(seconds=leaseSeconds)}
-    update: dict[str, Any] = {"$set": claimed}
+    # --- claiming ---
 
-    if inc:
-        update["$inc"] = dict(inc)
+    def _lease(self) -> datetime:
+        return utc_now() + timedelta(seconds=self.app.leaseSeconds)
 
-    before = collection.find_one_and_update(
-        {**where, "leaseUntil": {"$lte": now}},
-        update,
-        sort=[("leaseUntil", 1)],   # a waiting document's lease is its due time, so the most overdue goes first
-        return_document=ReturnDocument.BEFORE,
-    )
+    def _due(self, statuses: list[Status]) -> dict[str, Any]:
+        """Which records of these statuses may be claimed. Not what this process holds: that is alive, even if
+        the host was suspended and its lease ran out."""
 
-    if before is None:
+        return {"status": {"$in": statuses}, "leaseUntil": {"$lte": utc_now()}, "claimId": {"$nin": list(self.app._keeper.held)}}
+
+    def _giveUpDead(self):
+        """End what a process held that died, unless it may be tried again."""
+
+        died = self.collection.update_many({**self._due(["running"]), **self._spent}, {"$set": self._ending("failed", WORKER_DIED)})
+
+        if died.modified_count:
+            logger.error("%s: %d failed: %s", self.name, died.modified_count, WORKER_DIED)
+
+    def _claim(self, where: Where | None = None) -> R | None:
+        """Claim the record that has been due longest, or None if none is."""
+
+        while threading.current_thread() not in self.app._keeper.abandoned:
+            due = self._due(self._claimable)        # as of before the dead are given up, so it is none of those
+            self._giveUpDead()
+
+            raw = self.collection.find_one_and_update(
+                {"$and": [due, dict(where or {})]},
+                {"$set": {"status": "running", "claimId": newUid(), "claimedAt": utc_now(), "leaseUntil": self._lease()}, **self._counted},
+                sort=[("leaseUntil", 1)],
+                return_document=ReturnDocument.AFTER,
+            )
+
+            if raw is None:
+                return None
+
+            try:
+                return self._load(raw)
+            except Exception as e:      # a validator may raise anything
+                # stored by a version whose model was different; left alone, it would be claimed again and again
+                record = self.model.model_construct(uid=raw["uid"], status="running", claimId=raw["claimId"])
+                self._finish(record, "failed", error=f"it does not fit its model any more: {e}")
+                logger.error("%s: %s failed: %s", self.name, record.uid, record.error)
+
         return None
 
-    after = {**before, **claimed}
-
-    for name, step in (inc or {}).items():
-        after[name] = before.get(name, 0) + step
-
-    return Claim(before=before, after=after)
-
-
-def writeClaimed(
-        collection: Collection,
-        uid:        str,
-        claimId:    str | None,
-        fields:     Mapping[str, Any],
-        *,
-        where:      Mapping[str, Any] | None = None
-    ) -> bool:
-
-    """Write an outcome if this claim still holds the document, and let the document go.
-
-    The claimId is cleared with the write, so nothing more lands under this claim: not a second
-    outcome, and not a renewal racing the first one. False if the claim was lost — cancelled, taken
-    over when its lease lapsed, or already ended.
-    """
-
-    if claimId is None:
-        raise ValueError(f"document {uid} stands for no claim, so there is no claim to write under")
-
-    return collection.update_one(
-        {**(where or {}), "uid": uid, "claimId": claimId},
-        {"$set": {**fields, "claimId": None}}
-    ).matched_count > 0
-
-
-def ageOf(olderThan: float | timedelta) -> timedelta:
-    """An age given as seconds or a timedelta, refused if it is neither, or negative."""
-
-    if isinstance(olderThan, bool) or not isinstance(olderThan, (int, float, timedelta)):
-        raise TypeError(f"an age is a number of seconds or a timedelta, not {olderThan!r}")
-
-    age = olderThan if isinstance(olderThan, timedelta) else timedelta(seconds=olderThan)
-
-    if age < timedelta(0):
-        raise ValueError(f"an age cannot be negative: {age}")
-
-    return age
-
-
-def endedBefore(statuses: Iterable[str], cutoff: datetime) -> dict[str, Any]:
-    """Matches work that finished, in one of `statuses`, before `cutoff`. Work finished before its end
-    was recorded — a 2.0 document — counts by its createdAt, or failing that its deadline."""
-
-    return {
-        "status": {"$in": sorted(statuses)},
-        "$or": [
-            {"finishedAt": {"$lt": cutoff}},
-            {"finishedAt": None, "createdAt": {"$lt": cutoff}},
-            {"finishedAt": None, "createdAt": None, "deadline": {"$lt": cutoff}},
-        ],
-    }
-
-
-def notStarted() -> dict[str, Any]:
-    """Matches work nobody is running: waiting, or held by a worker that stopped renewing its lease."""
-
-    return {"$or": [
-        {"status": "pending"},
-        {"status": "running", "leaseUntil": {"$lte": utc_now()}},
-    ]}
-
-
-def cancelled() -> dict[str, Any]:
-    """The write that cancels work. The claimId goes with it, so a holder whose lease lapsed cannot
-    write an outcome over the cancel."""
-
-    return {"$set": {"status": "canceled", "finishedAt": utc_now(), "claimId": None}}
-
-
-# every Leases of the process, so a timed-out call's holds can be dropped wherever they were taken
-_everyLeases: weakref.WeakSet[Leases] = weakref.WeakSet()
-_everyLeasesLock = threading.Lock()
-
-
-def abandonHolds(threadId: int) -> int:
-    """Stop renewing every claim the thread `threadId` holds, in any collection. Returns how many.
-
-    For a call that outlived its timeout: it may still be running, but nobody waits for it any more,
-    so a pile item it holds is left to lapse — a spent try — and another worker can take it.
-    """
-
-    with _everyLeasesLock:
-        everyLeases = list(_everyLeases)
-
-    return sum(leases._dropThread(threadId) for leases in everyLeases)
-
-
-class Leases:
-    """The claims this process holds in one collection, and the thread that keeps them held.
-
-    A claim is held for exactly as long as its work runs, so its lease is renewed through a shutdown
-    that waits for the work to finish, and stops being renewed when the work ends — whoever ends it.
-    The renewing thread starts with the first claim held and ends with the last one let go. Each hold
-    remembers the thread that took it, so a call abandoned at its timeout stops holding anything.
-    """
-
-    def __init__(self, collection: Collection, leaseSeconds: float, *, name: str):
-        self.collection = collection
-        self.leaseSeconds = leaseSeconds
-        self.name = name
-
-        self._held: dict[str, tuple[str, int]] = {}     # claimId -> (uid, the holding thread)
-        self._lock = threading.Lock()
-        self._changed = threading.Condition(self._lock)
-        self._renewer: threading.Thread | None = None
-
-        with _everyLeasesLock:
-            _everyLeases.add(self)
-
-    @property
-    def interval(self) -> float:
-        # a few renewals per lease, so one slow or failed write does not lose the claim
-        return self.leaseSeconds / 3
-
-    def __len__(self) -> int:
-        with self._lock:
-            return len(self._held)
-
-    @property
-    def renewing(self) -> bool:
-        with self._lock:
-            return self._renewer is not None
-
-    def hold(self, uid: str, claimId: str):
-        with self._lock:
-            self._held[claimId] = (uid, threading.get_ident())
-
-            if self._renewer is None:
-                self._renewer = threading.Thread(target=self._renewLoop, name=f"pymonque-{self.name}-lease", daemon=True)
-                self._renewer.start()
-
-    def release(self, claimId: str):
-        with self._lock:
-            self._held.pop(claimId, None)
-
-            if not self._held:
-                self._changed.notify_all()      # so the renewer ends now, not an interval from now
-
-    def _dropThread(self, threadId: int) -> int:
-        with self._lock:
-            dropped = [claimId for claimId, (_, holder) in self._held.items() if holder == threadId]
-
-            for claimId in dropped:
-                del self._held[claimId]
-
-            if dropped and not self._held:
-                self._changed.notify_all()
-
-        for claimId in dropped:
-            logger.warning("%s: stopped renewing claim %s, held by a call abandoned at its timeout", self.name, claimId)
-
-        return len(dropped)
-
     @contextmanager
-    def holding(self, uid: str, claimId: str) -> Iterator[None]:
-        self.hold(uid, claimId)
+    def _holding(self, record: R) -> Iterator[None]:
+        """Renew the lease of a claimed record for as long as the block runs."""
+
+        mine = {"uid": record.uid, "claimId": record.claimId, "status": "running"}
+        claimId = str(record.claimId)
+
+        self.app._keeper.hold(claimId, lambda: self.collection.update_one(mine, {"$set": {"leaseUntil": self._lease()}}))
 
         try:
             yield
         finally:
-            self.release(claimId)
+            self.app._keeper.drop(claimId)
 
-    def renew(self) -> int:
-        """Push out the lease of every claim held here that still holds its document. Returns how many do."""
+    # --- ending ---
 
-        with self._lock:
-            held = dict(self._held)
+    def _ending(self, status: Status, error: str | None = None) -> dict[str, Any]:
+        return {"status": status, "error": error, "finishedAt": utc_now(), "claimId": None, **self._freed}
 
-        if not held:
-            return 0
+    def _finish(self, record: R, status: Status, result: Any = None, error: str | None = None, **fields: Any) -> bool:
+        """End a claimed record. False if the claim no longer holds it."""
 
-        return self.collection.update_many(
-            # the uid for the index; the claimId so a document another worker has taken since, or
-            # whose outcome is written, is left alone
-            {"uid": {"$in": sorted({uid for uid, _ in held.values()})}, "claimId": {"$in": list(held)}},
-            {"$set": {"leaseUntil": utc_now() + timedelta(seconds=self.leaseSeconds)}}
-        ).matched_count
+        ending = {**self._ending(status, error and _storable(error)), "result": result, **fields}
 
-    def _renewLoop(self):
+        return self._write(record, {**ending, "claimId": record.claimId})
+
+    def _write(self, record: R, fields: dict[str, Any]) -> bool:
+        """Set fields on a claimed record, here and in the database, if the claim still holds it. While the
+        database is away this waits for it, as long as a lease: the work is done, and would be lost. The
+        claimId stays, so that writing again is right when only the reply to a write was lost."""
+
+        if record.status != "running":
+            raise ValueError(f"{self.name}: {record.uid} is not held: it was not claimed, or it has ended")
+
+        mine = {"uid": record.uid, "claimId": record.claimId}
+        until = time.monotonic() + self.app.leaseSeconds
+
+        for name, value in fields.items():
+            setattr(record, name, value)
+
         while True:
-            # one lock for the check and the exit, or a claim held in between would find a renewer
-            # still set, start none, and never be renewed
-            with self._lock:
-                if self._held:
-                    self._changed.wait(self.interval)
-
-                if not self._held:
-                    self._renewer = None
-                    return
-
             try:
-                self.renew()
-            except Exception:
-                logger.exception("%s lease renewal failed", self.name)
+                written = self.collection.update_one(mine, {"$set": record.model_dump(include=set(fields))})
+                break
+            except (ConnectionFailure, WriteConcernError) as e:
+                if time.monotonic() > until:
+                    raise
 
-    def __repr__(self) -> str:
-        return f"Leases {self.name} ({len(self)} held)"
+                logger.warning("%s: %s ended %s, not written yet: %s", self.name, record.uid, record.status, e)
+                time.sleep(1)
+            except Exception as e:
+                if record.result is None:
+                    raise
+
+                # the work was done all the same, so only the result is given up
+                record.result, record.error = None, _storable(f"its result could not be stored: {e}")
+                logger.error("%s: %s: %s", self.name, record.uid, record.error)
+
+        if not written.matched_count:
+            logger.warning(
+                "%s: %s ended %s after its claim was lost, cancelled or its lease run out, so that was not recorded",
+                self.name, record.uid, record.status
+            )
+
+        return written.matched_count > 0
+
+    def cancel(self, uid: str) -> bool:
+        """Cancel one that nobody is working on. False if somebody is, or it ended, or there is none."""
+
+        return self.cancelMany({"uid": uid}) > 0
+
+    def cancelMany(self, where: Where | None = None) -> int:
+        """Cancel every one matching that nobody is working on. Work that is running cannot be stopped."""
+
+        idle = {"$or": [{"status": "pending"}, self._due(["running"])]}
+
+        return self.collection.update_many({"$and": [idle, dict(where or {})]}, {"$set": self._ending("canceled")}).modified_count
+
+    # --- looking ---
+
+    def count(self, where: Where | None = None, status: Status | None = None) -> int:
+        return super().count({"$and": [{"status": status}, dict(where or {})]} if status else where)
+
+    def purge(self, status: Status | None = None, *, olderThan: timedelta) -> int:
+        """Delete what finished longer ago than that: all of it, or only what ended in the status given."""
+
+        return self.deleteMany({"finishedAt": {"$lt": utc_now() - olderThan}, **({"status": status} if status else {})})
 
 
-class WorkerLoop:
-    """Worker threads that call one engine's `work()` until asked to stop.
+def _storable(error: str) -> str:
+    """An error as MongoDB takes it: not megabytes long, and with no lone surrogates."""
 
-    A worker checks for a stop request between pieces of work, never inside one, so a shutdown always
-    finishes what was already claimed. It sleeps only when there was nothing to do, so a backlog
-    drains without waiting between tasks, and a stop request wakes it at once.
-    """
-
-    def __init__(self, work: Callable[[], Any], *, name: str, pollInterval: float = 1.0):
-        self.work = work
-        self.name = name
-        self.pollInterval = pollInterval
-
-        self.count: int = 0     # threads started since the last full stop
-        self._stop = threading.Event()
-        self._threads: list[threading.Thread] = []
-        self._busy = 0
-        self._busyLock = threading.Lock()
-
-    @property
-    def running(self) -> bool:
-        return any(t.is_alive() for t in self._threads)
-
-    @property
-    def stopping(self) -> bool:
-        return self._stop.is_set()
-
-    @property
-    def busy(self) -> int:
-        """Workers in the middle of a piece of work."""
-
-        with self._busyLock:
-            return self._busy
-
-    @property
-    def threads(self) -> list[threading.Thread]:
-        return list(self._threads)
-
-    def _idle(self):
-        # jittered, so workers started together do not poll in lockstep; a wait on the stop event, so a
-        # shutdown does not sit through a whole interval
-        self._stop.wait(self.pollInterval * (0.9 + random.random() * 0.2))
-
-    def _loop(self):
-        while not self._stop.is_set():
-            with self._busyLock:
-                self._busy += 1
-
-            try:
-                worked = self.work()
-            except Exception:
-                # a failing iteration — the database away, a stored document that no longer fits its
-                # model — is logged, and the worker carries on
-                logger.exception("%s worker iteration failed", self.name)
-                worked = None
-            finally:
-                with self._busyLock:
-                    self._busy -= 1
-
-            if worked is None:
-                self._idle()
-
-    def start(self, count: int):
-        if count <= 0:
-            return
-
-        self._stop.clear()
-        self._threads = [t for t in self._threads if t.is_alive()]
-
-        threads = [
-            threading.Thread(target=self._loop, name=f"pymonque-{self.name}-{self.count + n}", daemon=True)
-            for n in range(count)
-        ]
-
-        self.count += count
-        self._threads.extend(threads)
-
-        for thread in threads:
-            thread.start()
-
-    def requestStop(self):
-        """Stop claiming, without waiting for the work in flight."""
-
-        self._stop.set()
-
-    def stop(self, timeout: float | None = None) -> bool:
-        """Stop claiming and wait for the work in flight. False if any worker was still busy when
-        `timeout` ran out."""
-
-        self._stop.set()
-
-        deadline = None if timeout is None else time.monotonic() + timeout
-
-        for thread in self._threads:
-            thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
-
-        self._threads = [t for t in self._threads if t.is_alive()]
-
-        if not self._threads:
-            self.count = 0
-
-        return not self._threads
-
-    def __repr__(self) -> str:
-        state = "stopping" if self.stopping else "running" if self.running else "idle"
-
-        return f"WorkerLoop {self.name} ({self.count} workers, {state})"
+    return error[-ERROR_LENGTH:].encode(errors="backslashreplace").decode()

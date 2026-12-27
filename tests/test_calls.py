@@ -1,242 +1,106 @@
-"""Calls stored as data: CallSpec, and checking a call against its function's signature when it is
-built and again when it runs."""
-
-from typing import Annotated
+"""Calls stored as data: how one is built, what is refused, and what the function gets."""
 
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PositiveInt, ValidationError
 
-from pymonque import CallSpec, Functions, task
-from pymonque.calls import nearestAttributes
-from pymonque.declarations import declaredOn
-from pymonque.documents import uuid4str
-from pymonque.exceptions import TaskNotFound, TaskValidationError
+from pymonque import BaseApp, CallSpec, task
+
+from tests.helpers import run
 
 
-# --- CallSpec ---
-
-def test_new_packs_kwargs():
-    spec = CallSpec.new("greet", name="Ada", greeting="Hi")
-
-    assert spec.functionName == "greet"
-    assert spec.kwargs == {"name": "Ada", "greeting": "Hi"}
+class Email(BaseModel):
+    to:         str
+    subject:    str = Field("hi", alias="Subject")
 
 
-def test_a_kwarg_may_be_called_functionName():
-    assert CallSpec.new("rename", functionName="other").kwargs == {"functionName": "other"}
-
-
-def test_a_call_dispatches_against_a_mapping():
-    assert CallSpec.new("greet", name="Ada")({"greet": lambda name: f"hi {name}"}) == "hi Ada"
-
-
-def test_a_call_dispatches_against_an_object():
-    class Source:
-        @staticmethod
-        def greet(name):
-            return f"hi {name}"
-
-    assert CallSpec.new("greet", name="Ada")(Source) == "hi Ada"
-
-
-def test_a_call_of_an_unknown_name_raises_keyerror():
-    with pytest.raises(KeyError):
-        CallSpec.new("missing")({})
-
-
-def test_a_call_roundtrips_through_mongo(db):
-    spec = CallSpec.new("greet", name="Ada", greeting="Hi")
-    db["specs"].insert_one(spec.model_dump())
-
-    assert CallSpec.model_validate(db["specs"].find_one()) == spec
-
-
-def test_bind_merges_kwargs():
-    assert CallSpec.new("sync", full=True).bind(accountId=7).kwargs == {"full": True, "accountId": 7}
-
-
-def test_bind_overrides_and_leaves_the_original_alone():
-    spec = CallSpec.new("sync", accountId=1)
-
-    assert spec.bind(accountId=2).kwargs == {"accountId": 2}
-    assert spec.kwargs == {"accountId": 1}
-
-
-# --- checking a call against its function ---
-
-class Member(BaseModel):
-    name: str
-
-
-class App:
+class App(BaseApp):
     @task
-    @staticmethod
-    def greet(name: str, greeting: str = "Hello") -> str:
-        return f"{greeting}, {name}!"
-
-    @task
-    def whoami(self) -> str:
-        return type(self).__name__
+    def echo(self, email: Email, tags: tuple[str, ...] = ("new",)) -> str:
+        return f"{type(email).__name__} {email.subject} {tags}"
 
     @task
     @staticmethod
-    def welcome(member: Member, times: int) -> str:
-        return f"{type(member).__name__} {member.name} x{times!r}"
+    def double(n: PositiveInt) -> int:
+        return n * 2
 
     @task
-    @staticmethod
-    def flexible(a: int, **extra) -> str:
-        return f"{a}:{sorted(extra)}"
+    @classmethod
+    def whose(cls) -> str:
+        return cls.__name__
 
     @task
-    @staticmethod
-    def anything(x):
-        return x
+    def loose(self, known: int, unknown, **more) -> list:
+        return [known, unknown, more]
 
     @task
-    @staticmethod
-    def retain(days: Annotated[int, Field(gt=0)]) -> int:
-        return days
+    def awkward(self, functionName: str, kwargs: int, model_config: int) -> list:
+        return [functionName, kwargs, model_config]
 
 
 @pytest.fixture
-def functions() -> Functions:
-    app = App()
-
-    return Functions(
-        {name: getattr(app, name) for name in declaredOn(App, task)},
-        what="task", notFound=TaskNotFound, invalid=TaskValidationError,
-    )
+def app(make):
+    return make(App)
 
 
-def test_building_by_name_and_through_the_class_agree(functions):
-    assert functions.build("greet", name="Ada") == App.greet(name="Ada")
+def test_a_call_is_built_through_the_class_or_by_name_and_made_through_the_app(app):
+    assert App.double(n=1) == app.task("double", n=1) == CallSpec(functionName="double", kwargs={"n": 1})
+    assert (app.double(1), app.whose(), app.echo(Email(to="x"))) == (2, "App", "Email hi ('new',)")
 
 
-def test_an_unknown_function_is_refused(functions):
-    with pytest.raises(TaskNotFound, match="does_not_exist"):
-        functions.build("does_not_exist")
+@pytest.mark.parametrize("call", [
+    CallSpec(functionName="nosuch"), App.double(), App.double(n="many"), App.double(n=0), App.double(n=1, m=1),
+    App.loose(known="x", unknown=1),
+], ids=repr)
+def test_a_call_that_would_not_run_is_not_stored(app, call):
+    with pytest.raises((LookupError, ValidationError)):
+        app.task.schedule(call)
+
+    assert app.task.count() == 0
 
 
-@pytest.mark.parametrize("kwargs", [
-    {},                                         # missing
-    {"name": "Ada", "nope": 1},                 # unknown
-    {"name": "Ada", "greeting": object()},      # wrongly typed
-], ids=["missing", "unknown", "wrongly typed"])
-def test_arguments_that_do_not_fit_are_refused(functions, kwargs):
-    with pytest.raises(TaskValidationError, match="greet"):
-        functions.build("greet", **kwargs)
+def test_a_call_is_checked_again_when_it_runs(app):
+    task = app.task.schedule(App.double(n=1))
+    app.task.collection.update_one({"uid": task.uid}, {"$set": {"work.kwargs.n": "many"}})
+
+    assert "ValidationError" in app.task.work().error
 
 
-def test_a_partial_check_takes_the_arguments_given_and_leaves_the_rest(functions):
-    call = CallSpec.new("greet", greeting="Hi")
-
-    assert functions.validate(call, complete=False) is call
-
-    with pytest.raises(TaskValidationError):
-        functions.validate(call)
+def test_the_function_gets_the_types_it_declares(app):
+    assert run(app, App.echo(email={"to": "x", "Subject": "yo"}, tags=["a"])).result == "Email yo ('a',)"
+    assert (run(app, App.double(n=2)).result, run(app, App.whose()).result) == (4, "App")
 
 
-@pytest.mark.parametrize("kwargs", [
-    {"nope": 1},
-    {"greeting": object()},
-], ids=["unknown", "wrongly typed"])
-def test_a_partial_check_still_refuses_arguments_given_wrong(functions, kwargs):
-    with pytest.raises(TaskValidationError, match="greet"):
-        functions.validate(CallSpec.new("greet", **kwargs), complete=False)
+def test_a_model_argument_is_stored_by_field_name(app):
+    assert run(app, App.echo(email=Email(to="x", Subject="yo"))).result == "Email yo ('new',)"
+    assert app.task.collection.find_one()["work"]["kwargs"] == {"email": {"to": "x", "subject": "yo"}}
 
 
-def test_a_partial_check_refuses_an_unknown_function(functions):
-    with pytest.raises(TaskNotFound):
-        functions.validate(CallSpec.new("does_not_exist"), complete=False)
+def test_arguments_may_have_any_name_and_kwargs_take_any_more(app):
+    assert run(app, App.awkward(functionName="f", kwargs=1, model_config=2)).result == ["f", 1, 2]
+    assert run(app, App.loose(known=1, unknown={"a": 1}, other=[2])).result == [1, {"a": 1}, {"other": [2]}]
 
 
-def test_an_optional_argument_may_be_omitted_and_the_function_applies_its_default(functions):
-    call = functions.build("greet", name="Ada")
-
-    assert call.kwargs == {"name": "Ada"}
-    assert functions.call(call) == "Hello, Ada!"
+def many(self, *numbers): ...
+def positional(self, number, /): ...
 
 
-def test_an_instance_task_does_not_expect_self(functions):
-    call = functions.build("whoami")
-
-    assert call.kwargs == {}
-    assert functions.call(call) == "App"
-
-
-def test_kwargs_accept_anything_extra(functions):
-    assert functions.call(CallSpec.new("flexible", a=1, whatever=2, more=3)) == "1:['more', 'whatever']"
+@pytest.mark.parametrize("function", [many, positional])
+def test_a_function_taking_arguments_by_position_is_refused(make, function):
+    with pytest.raises(TypeError, match="by position"):
+        make(type("Bad", (BaseApp,), {"bad": task(function)}))
 
 
-def test_kwargs_still_check_the_named_arguments(functions):
-    with pytest.raises(TaskValidationError):
-        functions.build("flexible", a="not an int")
+def test_a_subclass_replaces_a_task_or_takes_it_away(make):
+    class Sub(App):
+        @task
+        def double(self, n: int, by: int) -> int:
+            return n * by
 
+        def whose(self) -> str:
+            return "mine"
 
-def test_an_unannotated_argument_accepts_anything(functions):
-    marker = object()
+    app = make(Sub)
+    assert (run(app, Sub.double(n=2, by=3)).result, app.whose()) == (6, "mine")
 
-    assert functions.call(functions.build("anything", x=marker)) is marker
-
-
-def test_an_annotated_constraint_is_enforced(functions):
-    assert functions.call(functions.build("retain", days=30)) == 30
-
-    with pytest.raises(TaskValidationError):
-        functions.build("retain", days=0)
-
-
-def test_the_function_receives_models_and_coerced_values_not_stored_data(functions):
-    stored = CallSpec.model_validate(CallSpec.new("welcome", member=Member(name="Ada"), times="3").model_dump())
-
-    assert functions.call(stored) == "Member Ada x3"
-
-
-def test_a_call_is_checked_again_when_it_runs(functions):
-    with pytest.raises(TaskValidationError):
-        functions.call(CallSpec.new("greet"))
-
-
-def test_any_parameter_name_is_accepted():
-    def odd(_private: int, model_config: str, schema: int = 0):
-        return (_private, model_config, schema)
-
-    functions = Functions({"odd": odd})
-
-    assert functions.call(CallSpec.new("odd", _private="1", model_config="x")) == (1, "x", 0)
-
-
-def test_a_function_taking_positional_arguments_is_refused():
-    def positional(*rest):
-        return rest
-
-    with pytest.raises(TypeError, match="positionally"):
-        Functions({"positional": positional})
-
-
-def test_functions_know_their_names(functions):
-    assert "greet" in functions
-    assert "nope" not in functions
-    assert set(functions) == {"greet", "whoami", "welcome", "flexible", "anything", "retain"}
-
-
-# --- reflection ---
-
-def test_nearest_attributes_keep_the_nearest_definition_in_first_defined_order():
-    class Base:
-        a = "base"
-        b = "base"
-
-    class Child(Base):
-        b = "child"
-        c = "child"
-
-    resolved = {name: value for name, value in nearestAttributes(Child).items() if name in "abc"}
-
-    assert resolved == {"a": "base", "b": "child", "c": "child"}
-    assert list(resolved) == ["a", "b", "c"]
-
-
-def test_uuid4str_is_unique():
-    assert uuid4str() != uuid4str()
+    with pytest.raises(LookupError):
+        app.task("whose")

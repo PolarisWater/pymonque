@@ -1,42 +1,20 @@
-"""Interval functions for schedulers: the built-in distributions, and the engine that calls a registry
-of them."""
-
-from __future__ import annotations
+"""Distributions: how long a scheduler waits between two beats, drawn at random."""
 
 import math
 import random
 from datetime import timedelta
-from typing import Any, Callable
 
 from pydantic import NonNegativeFloat, PositiveFloat
 
-from .calls import CallSpec, Functions, nearestAttributes
-from .exceptions import DistributionNotFound, DistributionValidationError
+from .calls import CallSpec, Functions, argumentsOf, declared
 
 
 DAY = 86400
 
 
-def getStaticmethods(cls: type) -> dict[str, Callable]:
-    """Every public staticmethod on a class or its parents, the nearest definition winning."""
-
-    return {
-        name: value.__func__
-        for name, value in nearestAttributes(cls).items()
-        if isinstance(value, staticmethod) and not name.startswith("_")
-    }
-
-
 class BaseDistributions:
-    """The built-in distributions.
-
-    Subclass it to add your own: staticmethods not starting with `_`, each taking `dailyFrequency` —
-    how many times a day, on average — and returning a positive timedelta. The built-ins stay
-    available in a subclass.
-    """
-
-    # dailyFrequency is positive throughout: zero divides, and a negative interval walks a
-    # scheduler backwards, which no missed-beats rule can stop
+    """The built-in distributions. Subclass it to add your own: static methods that return the time to the
+    next beat, a timedelta above 0. Every one here takes how many beats a day it makes on average."""
 
     @staticmethod
     def constant(dailyFrequency: PositiveFloat) -> timedelta:
@@ -45,57 +23,39 @@ class BaseDistributions:
     @staticmethod
     def normal(dailyFrequency: PositiveFloat, stdFraction: NonNegativeFloat) -> timedelta:
         mean = DAY / dailyFrequency
-        interval = random.gauss(mean, mean * stdFraction)
 
-        # a wide enough spread draws below zero; floor it well clear of it
-        return timedelta(seconds=max(interval, mean / 100))
+        # a wide spread also draws below zero, so it is cut off above it, which makes the mean a little longer
+        return timedelta(seconds=max(random.gauss(mean, mean * stdFraction), mean / 100))
 
     @staticmethod
     def lognormal(dailyFrequency: PositiveFloat, sigma: NonNegativeFloat) -> timedelta:
         mean = DAY / dailyFrequency
-        mu = math.log(mean) - sigma ** 2 / 2   # so the mean, not the median, matches the frequency
 
-        return timedelta(seconds=random.lognormvariate(mu, sigma))
+        # shifted so that the mean, not the median, matches the frequency
+        return timedelta(seconds=random.lognormvariate(math.log(mean) - sigma ** 2 / 2, sigma))
 
     @staticmethod
     def exponential(dailyFrequency: PositiveFloat) -> timedelta:
         return timedelta(seconds=random.expovariate(dailyFrequency / DAY))
 
 
-class DistributionEngine:
-    """A registry of distributions, and the calls that name them."""
+class Distributions(Functions):
+    """The distributions of an app."""
 
-    def __init__(self, registry: type[BaseDistributions] = BaseDistributions):
-        if not (isinstance(registry, type) and issubclass(registry, BaseDistributions)):
-            raise TypeError(f"a distribution registry subclasses BaseDistributions, not {registry!r}")
+    def __init__(self, registry: type[BaseDistributions]):
+        functions = {
+            name: method.__func__ for name, method in declared(registry, staticmethod).items() if not name.startswith("_")
+        }
 
-        self.registry: type[BaseDistributions] = registry
-        self.functions = Functions(
-            getStaticmethods(registry),
-            what="distribution",
-            notFound=DistributionNotFound,
-            invalid=DistributionValidationError,
-        )
-
-    def __call__(self, functionName: str, /, **kwargs: Any) -> CallSpec:
-        """A call of the distribution of this name, checked."""
-
-        return self.functions.build(functionName, **kwargs)
-
-    def validate(self, distribution: CallSpec) -> CallSpec:
-        return self.functions.validate(distribution)
+        super().__init__("distribution", functions, {name: argumentsOf(func) for name, func in functions.items()})
 
     def gen(self, distribution: CallSpec) -> timedelta:
         """Draw an interval."""
 
-        interval = self.functions.call(distribution)
+        interval = self.run(distribution)
 
-        if not isinstance(interval, timedelta):
-            raise DistributionValidationError(f"{distribution!r} returned {interval!r}, not a timedelta")
-
-        # a custom distribution too: a scheduler on an interval that is not positive never moves
-        # forward, so it would emit on every poll for as long as it exists
-        if interval <= timedelta(0):
-            raise DistributionValidationError(f"{distribution!r} returned {interval}; an interval must be positive")
+        # a scheduler that does not move forward would emit for ever
+        if not isinstance(interval, timedelta) or interval <= timedelta(0):
+            raise ValueError(f"{distribution!r} gave {interval!r}, not a timedelta above 0")
 
         return interval

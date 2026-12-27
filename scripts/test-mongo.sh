@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Run the test suite against a real MongoDB — a single-node replica set in Docker, so majority writes
-# and the server's clock behave as in production — instead of mongomock. Local only: it needs Docker.
+# behave as in production — instead of mongomock. Local only: it needs Docker.
 #
 #   scripts/test-mongo.sh                 # the whole suite
-#   scripts/test-mongo.sh tests/test_task_claims.py -k race
+#   scripts/test-mongo.sh tests/test_claims.py -k twice
 #
 # MONGO_IMAGE (default mongo:7) and MONGO_PORT (default 27099) choose the server. The container is
 # removed afterwards, whatever the result.

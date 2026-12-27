@@ -1,670 +1,363 @@
-"""BaseApp: an app's documents and work, declared in one class, and the processes that run it.
+"""BaseApp: an app declared in one class, and the processes that run it."""
 
-    class App(BaseApp):
-        distributions = MyDistributions
-
-        groups  = collection(Group, key="groupId")
-        heavy   = tasks(RenderTask, leaseSeconds=900)
-        nightly = schedulers(emitsInto=heavy, missed="skip")
-        outbox  = pile(Email, maxAttempts=3)
-
-        @task(timeout=60)
-        def sync(self, accountId: int): ...
-
-    app = App(db)                   # any process: enqueue, query — writes nothing but indexes
-    app.run(taskWorkers=4)          # a worker process: housekeeping, workers, until a signal
-
-Shared behaviour — declarations, defaults, the distribution registry — lives on the class, so every
-process that imports it agrees; per-process pacing is passed to the constructor.
-"""
-
-from __future__ import annotations
-
+import hashlib
+import json
 import logging
 import os
+import random
 import signal
+import socket
 import threading
 import time
+from collections.abc import Mapping
 from datetime import timedelta
-from typing import Annotated, Any, Callable, ClassVar, Mapping, Sequence
+from functools import cached_property
+from typing import Annotated, Any, ClassVar
 
-from pydantic import Field
+import pymongo
+from pydantic import Field, TypeAdapter
+from pydantic.json_schema import GenerateJsonSchema
 from pymongo.database import Database
+from pymongo.errors import PyMongoError
 
-from .calls import nearestAttributes
-from .declarations import Declaration, collection, declaredOn, pile, schedulers, task, tasks
-from .declarations import task as _task     # `task` is the default task engine inside BaseApp's body
-from .distributions import BaseDistributions, DistributionEngine
-from .documents import CollectionEngine, syncClock, uuid4str
-from .piles import PileEngine
-from .schedulers import SchedulerEngine
-from .settings import LEASE_SECONDS, UNSET, AppDefaults, orDefault
-from .tasks import TaskEngine, taskFunctions
-from .versions import HEARTBEAT_INTERVAL, WORKER_STALE_AFTER, Registry, fingerprint, schemaOf, signatureOf
+from .calls import Functions, declared
+from .claims import Keeper
+from .distributions import BaseDistributions, Distributions
+from .documents import Part, Stored, UtcDatetime, newUid, utc_now
+from .piles import pile
+from .schedulers import schedulers
+from .tasks import TaskFunction, task, tasks
 
 
 logger = logging.getLogger("pymonque")
 
-BACKLOG_WARN_AFTER = 60     # seconds work may sit due before the app says nobody is free to take it
-BACKLOG_INTERVAL = 30       # seconds between those checks
-SHORT_LEASE = 10            # seconds; a shorter lease is lost to one slow write or stall, and is logged
+HEARTBEAT = 15          # seconds between two signs of life from a process, at most
+GONE_AFTER = 60         # seconds without one after which it is not counted as live
 
-WorkerCounts = int | Mapping[str, int]
+
+class VersionMismatch(Exception):
+    """A live process runs another version of the app."""
+
+
+class Worker(Stored):
+    """A process of the app, as it checked in."""
+
+    fingerprint:    str
+    host:           str
+    pid:            int
+    startedAt:      UtcDatetime
+    lastSeen:       UtcDatetime
+    workers:        dict[str, int] = {}     # threads, by engine
+    leftBehind:     int = 0                 # calls that outlived their timeout and still run
+
+
+class _Shape(GenerateJsonSchema):
+    """The JSON schema of what is stored: without defaults, which are code and may print differently in
+    every process, and with only the kind of a type that has no schema."""
+
+    def default_schema(self, schema):
+        return self.generate_inner(schema["schema"])
+
+    def handle_invalid_for_json_schema(self, schema, error_info):
+        return {"python": schema["type"]}
 
 
 class BaseApp:
-    """An app's documents and work. Subclass it and declare them; construct it in every process.
+    """An app. Subclass it and declare the parts:
 
-    Constructing an app never writes to shared state beyond creating indexes, so any process may do it
-    at any time. Housekeeping belongs to a process that starts workers: `startWorkers()` or `run()`.
+        class App(BaseApp):
+            groups = collection(Group)
+            outbox = pile(Email, maxAttempts=3)
+
+            @task(timeout=60)
+            def sync(self, accountId: int): ...
+
+        app = App(db)               # in any process, at any time: it writes nothing but indexes
+        app.run(taskWorkers=4)      # in a worker process
     """
 
-    # the interval functions schedulers draw from; a BaseDistributions subclass adds your own
+    # the functions that schedulers draw their intervals from
     distributions: ClassVar[type[BaseDistributions]] = BaseDistributions
 
-    # the default engines, named after their attributes; a declaration of the same name replaces one and
-    # takes over its collection. Declared here, so replacing one is what replacing any declaration is.
-    task = tasks()
-    scheduler = schedulers()
-
-    # Defaults, for every declaration that leaves the setting out. Declared in code like what they
-    # apply to: every process must agree on them, so they are part of the fingerprint.
-    taskTimeout:            float | None    = None          # seconds a call may run; None: no limit
-    taskSkipAfter:          float | None    = None          # seconds past its deadline still worth running
-    taskLeaseSeconds:       float           = LEASE_SECONDS
-    schedulerMissed:        str             = "once"        # skip, once or replay
-    schedulerLeaseSeconds:  float           = LEASE_SECONDS
-    pileMaxAttempts:        int             = 1
-    pileLeaseSeconds:       float           = LEASE_SECONDS
-
-    # set by __init__, so a declaration under one of these names would be shadowed
-    _INSTANCE_ATTRIBUTES: ClassVar[frozenset[str]] = frozenset({
-        "db", "defaults", "distribution", "functions", "limits", "fingerprint",
-        "collections", "piles", "taskEngines", "schedulerEngines",
-        "enforceVersion", "heartbeatInterval", "backlogWarnAfter", "backlogInterval", "retireAfter",
-        "workerUid", "registry", "retired",
-    })
-
-    # the default engines, the one sanctioned replacement: each by a declaration of its own kind
-    _REPLACEABLE: ClassVar[dict[str, type]] = {"task": tasks, "scheduler": schedulers}
-
-    def __init_subclass__(cls, **kwargs: Any):
-        super().__init_subclass__(**kwargs)
-
-        cls._refuseReserved()
-
-        # checked where they are written, like every declaration
-        AppDefaults.of(cls)
-
-        registry = cls.distributions
-
-        if not (isinstance(registry, type) and issubclass(registry, BaseDistributions)):
-            raise TypeError(f"{cls.__name__}.distributions must be a BaseDistributions subclass, not {registry!r}")
-
-        cls._refuseLostTargets()
-
-    @classmethod
-    def _refuseReserved(cls):
-        """Refuse a declaration that would replace part of the app itself: a pile named `backlog` would
-        break the backlog check, a task named `init` the startup."""
-
-        reserved = (set(dir(BaseApp)) | BaseApp._INSTANCE_ATTRIBUTES) - {"__doc__", "__module__"}
-
-        for name, value in cls.__dict__.items():
-            if not isinstance(value, (Declaration, task)) or name not in reserved:
-                continue
-
-            if isinstance(value, cls._REPLACEABLE.get(name, ())):
-                continue
-
-            what = f"a {cls._REPLACEABLE[name].__name__}(...) declaration" if name in cls._REPLACEABLE else "another name"
-
-            raise TypeError(f"{cls.__name__}.{name} would replace BaseApp.{name}; declare it as {what}")
-
-    @classmethod
-    def _refuseLostTargets(cls):
-        """A scheduler engine emits into the task engine its reference names, followed by name: a
-        subclass that replaces that engine replaces it for the schedulers too. Replaced by something
-        that is not a task engine, it is refused here rather than when the app is built."""
-
-        engines = declaredOn(cls, tasks)
-
-        for name, declared in declaredOn(cls, schedulers).items():
-            target = cls._emitsInto(declared)
-
-            if target not in engines:
-                raise TypeError(
-                    f"{cls.__name__}.{name} emits into {target}, which {cls.__name__} replaced with "
-                    f"{nearestAttributes(cls).get(target)!r}, not a task engine"
-                )
-
-    @staticmethod
-    def _emitsInto(declared: schedulers) -> str:
-        return "task" if declared.emitsInto is UNSET else declared.emitsInto.name
-
-    def __init__(
-            self,
-            db:                     Database,
-            *,
-            taskPollInterval:       float = 1.0,
-            schedulerPollInterval:  float = 1.0,
-            enforceVersion:         bool = True,
-            heartbeatInterval:      float = HEARTBEAT_INTERVAL,
-            workerStaleAfter:       float = WORKER_STALE_AFTER,
-            backlogWarnAfter:       float | None = BACKLOG_WARN_AFTER,
-            backlogInterval:        float = BACKLOG_INTERVAL,
-            retireAfter:            int | None = None
-        ):
-
-        """Build every part the class declares, against `db`.
-
-        Everything here is per-process pacing and diagnostics, which processes may set differently:
-        poll intervals (a declaration's own `pollInterval` wins), the heartbeat, the backlog warning
-        (None turns it off), and `retireAfter` — the number of abandoned threads at which a worker
-        process stops claiming, drains, and leaves `run()` for its supervisor to restart it.
-        """
-
-        cls = type(self)
-
-        if retireAfter is not None and retireAfter < 1:
-            raise ValueError(f"retireAfter is a number of abandoned threads, at least 1, or None; not {retireAfter!r}")
-
-        self.db = db
-
-        # every process keeps time by the database server's clock, so leases compare across hosts; a
-        # read, like creating indexes, and safe from any process
-        syncClock(db)
-
-        self.defaults = AppDefaults.of(cls)
-        self.distribution = DistributionEngine(cls.distributions)
-
-        declaredTasks = declaredOn(cls, task)
-
-        # tasks belong to no engine: every task engine runs any of them, bound to this app
-        self.functions = taskFunctions({name: getattr(self, name) for name in declaredTasks})
-        self.limits = {name: declared.limitsWith(self.defaults) for name, declared in declaredTasks.items()}
-
-        # storage first, so a task reaches a collection or a pile through its app
-        self.collections: dict[str, CollectionEngine] = {
-            name: CollectionEngine(declared.collectionIn(db), declared.model, name=name, key=declared.key, extraIndexes=declared.extraIndexes)
-            for name, declared in declaredOn(cls, collection).items()
-        }
-
-        self.piles: dict[str, PileEngine] = {
-            name: PileEngine(
-                declared.collectionIn(db), declared.model, name=name,
-                settings=declared.settingsWith(self.defaults), extraIndexes=declared.extraIndexes,
-            )
-            for name, declared in declaredOn(cls, pile).items()
-        }
-
-        self.taskEngines: dict[str, TaskEngine] = {
-            name: TaskEngine(
-                declared.collectionIn(db), declared.model, name=name,
-                functions=self.functions,
-                settings=declared.settingsWith(self.defaults),
-                limits=self.limits,
-                distributions=self.distribution,
-                extraIndexes=declared.extraIndexes,
-                pollInterval=orDefault(declared.pollInterval, taskPollInterval),
-            )
-            for name, declared in declaredOn(cls, tasks).items()
-        }
-
-        self.schedulerEngines: dict[str, SchedulerEngine] = {
-            name: SchedulerEngine(
-                declared.collectionIn(db), declared.model, name=name,
-                settings=declared.settingsWith(self.defaults),
-                tasks=self.taskEngines[cls._emitsInto(declared)],
-                extraIndexes=declared.extraIndexes,
-                pollInterval=orDefault(declared.pollInterval, schedulerPollInterval),
-            )
-            for name, declared in declaredOn(cls, schedulers).items()
-        }
-
-        # each part under the name it was declared as; the class keeps the declaration
-        for parts in (self.collections, self.piles, self.taskEngines, self.schedulerEngines):
-            for name, part in parts.items():
-                setattr(self, name, part)
-
-        self.enforceVersion = enforceVersion
-        self.heartbeatInterval = heartbeatInterval
-        self.backlogWarnAfter = backlogWarnAfter
-        self.backlogInterval = backlogInterval
-        self.retireAfter = retireAfter
-        self.retired = False
-
-        self._warnShortLeases()
-
-        self.fingerprint = fingerprint(self._surface())
-        self.workerUid = uuid4str()
-        self.registry = Registry(db["pymonque_workers"], uid=self.workerUid, fingerprint=self.fingerprint, staleAfter=workerStaleAfter)
-
-        for engine in self.taskEngines.values():
-            engine.onAbandoned = self._onAbandoned
-
-        self._stopping = False
-        self._quit = threading.Event()      # what the monitor threads wait on
-        self._monitors: dict[str, threading.Thread] = {}
-        self._previousHandlers: dict[int, Any] = {}
-        self._retiring = threading.Lock()
-
-        # NB: init() is deliberately not called here. Constructing an app must be safe from any process
-        # at any time; housekeeping belongs to a process that is taking over as a worker.
-
-    def _warnShortLeases(self):
-        """Say so when a lease is short enough to be lost without anyone dying.
-
-        A lease is renewed every third of its length, so a lease of L seconds is taken over after a
-        stall of about 2L/3 — a slow write, a paused VM, a thread held by a long C call. At a few
-        seconds that happens in ordinary operation, and live work is written off or worked twice.
-        """
-
-        parts = {**self.taskEngines, **self.schedulerEngines, **self.piles}
-
-        for name, part in parts.items():
-            lease = part.settings.leaseSeconds
-
-            if lease < SHORT_LEASE:
-                logger.warning(
-                    "%s has a lease of %gs: a stall of about %.1fs — one slow write, a paused VM — hands its "
-                    "live work to another worker. Leases under %ds are for tests.",
-                    name, lease, lease * 2 / 3, SHORT_LEASE
-                )
-
-    # --- one version at a time ---
-
-    def _surface(self) -> list[str]:
-        """What every process running this app must agree on: each task's signature and resolved limits,
-        each distribution's signature, and each part's collection, model and shared settings.
-
-        Settings are in here because they are shared behaviour: one process giving up an item another
-        would claim again, or taking over work another still holds, is a split brain over the same
-        documents, not two harmless local choices.
-        """
-
-        parts = [
-            f"task {signatureOf(name, func)} {self.limits[name].model_dump()}"
-            for name, func in sorted(self.functions.functions.items())
-        ]
-
-        parts += [f"distribution {signatureOf(name, func)}" for name, func in sorted(self.distribution.functions.functions.items())]
-
-        parts += [
-            f"tasks {name} {engine.collection.name} {engine.settings.model_dump()} {schemaOf(engine.model)}"
-            for name, engine in sorted(self.taskEngines.items())
-        ]
-
-        parts += [
-            f"schedulers {name} {engine.collection.name} emitsInto={engine.tasks.name} {engine.settings.model_dump()} {schemaOf(engine.model)}"
-            for name, engine in sorted(self.schedulerEngines.items())
-        ]
-
-        parts += [
-            f"pile {name} {engine.collection.name} {engine.settings.model_dump()} {schemaOf(engine.payload)}"
-            for name, engine in sorted(self.piles.items())
-        ]
-
-        parts += [
-            f"collection {name} {engine.collection.name} key={engine.key} {schemaOf(engine.model)}"
-            for name, engine in sorted(self.collections.items())
-        ]
-
-        return parts
-
-    def liveWorkers(self) -> list[dict[str, Any]]:
-        """Worker processes of this app that have checked in recently, whatever their version."""
-
-        return self.registry.live()
-
-    def taskWorkers(self) -> dict[str, int]:
-        """Task worker threads on each task engine, across every process that has checked in.
-
-        A process running no task workers of its own must not report that nobody is working.
-        """
-
-        counts = dict.fromkeys(self.taskEngines, 0)
-
-        for worker in self.liveWorkers():
-            byEngine = worker.get("taskWorkers")
-
-            # a 2.0 process reports one number, for an engine this version cannot name
-            if isinstance(byEngine, dict):
-                for name, count in byEngine.items():
-                    counts[name] = counts.get(name, 0) + count
-
-        return counts
-
-    def init(self):
-        """Housekeeping, before this process starts workers: on every task engine — whether or not this
-        process works it, so an engine nobody works is still cleaned — waiting tasks whose function is
-        gone are flagged incompatible, and tasks a dead worker left running whose function is gone are
-        written off, since no claim would ever take them.
-
-        It decides from this process's tasks, so it is refused while a live worker runs another version.
-        """
-
-        if self.enforceVersion:
-            self.registry.verify()
-
-        for engine in self.taskEngines.values():
-            flagged = engine.flagIncompatible()
-            stuck = engine.writeOffStuck()
-
-            if flagged or stuck:
-                logger.warning(
-                    "%r: %d waiting task(s) flagged incompatible and %d left running written off, "
-                    "their function gone from this app", engine, flagged, stuck
-                )
-
-    # --- keeping the history in bounds ---
-
-    @_task(timeout=None, skipAfter=None)     # its own limits: an app's short taskTimeout must not cut a big cleanup short
+    # how long after a process died the work it held is taken over; a live one renews its leases
+    leaseSeconds: ClassVar[float] = 300
+
+    db:             Database[dict[str, Any]]
+    functions:      Functions           # the tasks, by name
+    distribution:   Distributions
+    taskEngines:    dict[str, tasks]
+    piles:          dict[str, pile]
+    pollInterval:   float
+    retireAfter:    int | None
+    retired:        bool                # it stopped itself, having too many threads left behind
+
+    registry = Part(Worker, "pymonque_workers")
+
+    @task
     def cleanupFinished(self, days: Annotated[float, Field(ge=0)] = 30) -> dict[str, int]:
-        """Delete what finished more than `days` ago: tasks on every task engine, items on every pile,
-        and the records of worker processes gone that long. Returns how many of each.
-
-        Finished work stays until then, as the history of what ran. A task like any other, so it runs
-        on a scheduler — once a day is plenty:
-
-            app.scheduler.ensure("cleanup", App.cleanupFinished(days=30), app.distribution("constant", dailyFrequency=1))
-        """
+        """Delete the tasks and items that finished more than `days` ago, and the processes gone as long.
+        Schedule it: until then all of it is kept, as the history of what ran."""
 
         age = timedelta(days=days)
 
         return {
-            "tasks":    sum(engine.purge(age) for engine in self.taskEngines.values()),
-            "items":    sum(engine.purge(("done", "failed", "canceled"), olderThan=age) for engine in self.piles.values()),
-            "workers":  self.registry.forgetGone(max(age, timedelta(seconds=self.registry.staleAfter))),
+            "tasks": sum(engine.purge(olderThan=age) for engine in self.taskEngines.values()),
+            "items": sum(each.purge(olderThan=age) for each in self.piles.values()),
+            "workers": self.registry.deleteMany({"lastSeen": {"$lt": utc_now() - max(age, timedelta(seconds=GONE_AFTER))}}),
         }
+
+    # after the last @task above, which this hides
+    task = tasks()
+    scheduler = schedulers()
+
+    def __init_subclass__(cls, **kwargs: Any):
+        super().__init_subclass__(**kwargs)
+
+        # these may be replaced by one of their kind, and no other name of BaseApp by a part or a task
+        replaceable = {"task": tasks, "scheduler": schedulers, "cleanupFinished": TaskFunction}
+
+        for name, value in {**declared(cls, Part), **declared(cls, TaskFunction)}.items():
+            own = name in vars(BaseApp) or name in BaseApp.__annotations__
+
+            if own and value is not vars(BaseApp).get(name) and not isinstance(value, replaceable.get(name, ())):
+                raise TypeError(f"{cls.__name__}.{name} would replace a part of BaseApp; give it another name")
+
+            if isinstance(value, schedulers) and not isinstance(getattr(cls, value.emitsInto, None), tasks):
+                raise TypeError(f"{cls.__name__}.{name} emits into {value.emitsInto}, which is not a task engine of this app")
+
+    def __init__(self, db: Database, *, pollInterval: float = 1.0, retireAfter: int | None = None):
+        """`pollInterval`: seconds an idle worker waits before it looks again. `retireAfter`: how many calls
+        may outlive their timeout, and still run, before this process stops itself to be started afresh."""
+
+        cls = type(self)
+
+        self.db = db
+        self.pollInterval = pollInterval
+        self.retireAfter = retireAfter
+        self.retired = False
+
+        functions = declared(cls, TaskFunction)
+
+        self.functions = Functions(
+            "task", {name: getattr(self, name) for name in functions}, {name: each.arguments for name, each in functions.items()},
+        )
+        self.distribution = Distributions(cls.distributions)
+
+        self._keeper = Keeper(min(HEARTBEAT, self.leaseSeconds / 3))
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._uid = newUid()
+        self._lastSeen = utc_now()
+
+        self._parts = {name: part._bind(self) for name, part in declared(cls, Part).items()}
+        self.taskEngines = {name: part for name, part in self._parts.items() if isinstance(part, tasks)}
+        self.piles = {name: part for name, part in self._parts.items() if isinstance(part, pile)}
+
+        for name, part in self._parts.items():
+            setattr(self, name, part)
+
+    # --- one version at a time ---
+
+    @cached_property
+    def fingerprint(self) -> str:
+        """What the processes sharing a database must agree on: the arguments and limits of every task, the
+        distributions, and the settings and stored fields of every part. It cannot see what a function does."""
+
+        def shape(of: Any) -> Any:
+            schema = (of if isinstance(of, TypeAdapter) else TypeAdapter(of)).json_schema(schema_generator=_Shape)
+
+            # without the descriptions, which docstrings are
+            return json.loads(json.dumps(schema), object_hook=lambda each: {
+                name: value for name, value in each.items() if name != "description" or isinstance(value, dict)
+            })
+
+        surface = [
+            *([name, each.timeout, each.skipAfter, shape(each.arguments)] for name, each in declared(type(self), TaskFunction).items()),
+            *([name, shape(arguments)] for name, arguments in self.distribution.arguments.items()),
+            *(
+                # its plain attributes are its settings
+                [name, {k: v for k, v in vars(part).items() if isinstance(v, str | int | float)}, shape(part.model)]
+                for name, part in self._parts.items()
+            ),
+        ]
+
+        return hashlib.sha1("\n".join(sorted(json.dumps(each, sort_keys=True) for each in surface)).encode()).hexdigest()[:12]
+
+    @property
+    def workerUid(self) -> str:
+        """This process, in the registry. A forked one is another."""
+
+        return f"{self._uid}-{os.getpid()}"
+
+    def liveWorkers(self) -> list[dict[str, Any]]:
+        """The processes that are checked in, whatever their version."""
+
+        since = utc_now() - timedelta(seconds=GONE_AFTER)
+
+        return list(self.registry.collection.find({"lastSeen": {"$gte": since}}, {"_id": 0}))
+
+    def _refuseOtherVersions(self):
+        others = [each for each in self.liveWorkers() if each.get("fingerprint") != self.fingerprint]
+
+        if others:
+            where = ", ".join(f"{each.get('host')}:{each.get('pid')} ({each.get('fingerprint')})" for each in others)
+
+            raise VersionMismatch(f"another version of this app is live: {where}; this is {self.fingerprint}. Stop that one first.")
+
+    def checkIn(self, workers: Mapping[str, int] | None = None):
+        """Be counted as a live process until checkOut(). Workers do it when they start; a process without
+        any may too, so that a worker of another version refuses to start beside it."""
+
+        self._lastSeen = utc_now()
+
+        worker = Worker(
+            uid=self.workerUid, fingerprint=self.fingerprint, host=socket.gethostname(), pid=os.getpid(),
+            startedAt=self._lastSeen, lastSeen=self._lastSeen, workers=dict(workers or {}),
+        )
+        self.registry.collection.replace_one({"uid": worker.uid}, worker.model_dump(), upsert=True)
+        self._keeper.hold(worker.uid, self._stillHere)
+
+    def _stillHere(self):
+        now = utc_now()
+        leftBehind = sum(thread.is_alive() for thread in self._keeper.abandoned)
+        self.registry.collection.update_one({"uid": self.workerUid}, {"$set": {"lastSeen": now, "leftBehind": leftBehind}})
+
+        # it was suspended or cut off, and another version may have started meanwhile
+        if self.running and now - self._lastSeen > timedelta(seconds=GONE_AFTER):
+            try:
+                self._refuseOtherVersions()
+            except VersionMismatch:
+                logger.exception("this process was gone for a while, so it stops")
+                self.requestStop()
+
+        self._lastSeen = now
+
+    def checkOut(self):
+        """Not be counted any more. stopWorkers() does it too."""
+
+        self._keeper.drop(self.workerUid)
+
+        try:
+            with pymongo.timeout(5):
+                self.registry.delete(self.workerUid)
+        except PyMongoError as e:
+            logger.warning("this process was not checked out, and counts as live for another %ds: %r", GONE_AFTER, e)
 
     # --- workers ---
 
-    @property
-    def engines(self) -> list[TaskEngine | SchedulerEngine]:
-        """Every engine that runs workers."""
+    def run(self, taskWorkers: int | Mapping[str, int] = 0, schedulerWorkers: int = 0, timeout: float | None = None) -> bool:
+        """Work until SIGINT or SIGTERM, then finish what is in flight and return. Another signal, a second
+        or more later, exits at once. Returns False if `timeout` seconds were not enough to finish; None waits
+        however long it takes.
 
-        return [*self.taskEngines.values(), *self.schedulerEngines.values()]
-
-    @staticmethod
-    def _counts(setting: str, given: WorkerCounts, engines: Mapping[str, Any]) -> dict[str, int]:
-        """An int is that many threads on every engine of the kind; a dict sets engines by name."""
-
-        if isinstance(given, bool) or not isinstance(given, (int, Mapping)):
-            raise TypeError(f"{setting} is a number of threads per engine, or a dict of engine name to one; not {given!r}")
-
-        counts = dict.fromkeys(engines, given) if isinstance(given, int) else dict(given)
-        unknown = sorted(set(counts) - set(engines))
-
-        if unknown:
-            raise ValueError(f"{setting} names {', '.join(unknown)}, which this app has no engine of; it has {', '.join(engines)}")
-
-        for name, count in counts.items():
-            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                raise ValueError(f"{setting}[{name!r}] is a number of threads, not {count!r}")
-
-        return counts
-
-    def startWorkers(self, taskWorkers: WorkerCounts = 0, schedulerWorkers: WorkerCounts = 0):
-        """Start worker threads: `taskWorkers` on the task engines and `schedulerWorkers` on the scheduler
-        engines, each an int for every engine of its kind or a dict of engine name to count.
-
-        Runs housekeeping first, and refuses if a live worker process runs another version.
+            drained = app.run(taskWorkers=4, schedulerWorkers=1)
+            sys.exit(3 if app.retired else 0 if drained else 1)
         """
 
-        taskCounts = self._counts("taskWorkers", taskWorkers, self.taskEngines)
-        schedulerCounts = self._counts("schedulerWorkers", schedulerWorkers, self.schedulerEngines)
+        if not taskWorkers and not schedulerWorkers:
+            raise ValueError("give run() workers to start, such as taskWorkers=4, schedulerWorkers=1")
 
-        self._stopping = False
-        self._quit.clear()
+        signals: list[float] = []
 
-        self.init()     # refuses here if a live worker is running other code
-        self.registry.register(self._report())
-        self._monitor("heartbeat", self._heartbeat)
+        def onSignal(signum: int, frame: Any):
+            signals.append(time.monotonic())
 
-        for name, count in taskCounts.items():
-            self.taskEngines[name].workers.start(count)
+            if signals[-1] > signals[0] + 1:        # not one stop that arrives twice, as systemd and `uv run` make it
+                os._exit(128 + signum)
 
-        for name, count in schedulerCounts.items():
-            self.schedulerEngines[name].workers.start(count)
+        previous = {each: signal.signal(each, onSignal) for each in (signal.SIGINT, signal.SIGTERM)}
 
-        self.registry.beat(self._report())
+        try:
+            self.startWorkers(taskWorkers, schedulerWorkers)
 
-        if self.backlogWarnAfter is not None:
-            self._checkBacklog()    # say it now if the backlog is already old
-            self._monitor("backlog", self._watchBacklog)
+            while self.running and not signals and not self._stop.is_set():
+                time.sleep(0.1)
 
-    def _report(self) -> dict[str, Any]:
-        """What this process tells the others on its heartbeat."""
+            logger.info("stopping: finishing what is in flight")
 
-        return {
-            "taskWorkers":      {name: engine.workers.count for name, engine in self.taskEngines.items()},
-            "schedulerWorkers": {name: engine.workers.count for name, engine in self.schedulerEngines.items()},
-            "abandonedThreads": sum(len(engine.abandoned()) for engine in self.taskEngines.values()),
-        }
+            return self.stopWorkers(timeout)
+        finally:
+            for each, handler in previous.items():
+                signal.signal(each, handler)
 
-    def _monitor(self, name: str, target: Callable[[], None]):
-        """Start one background loop, once: a second startWorkers() must not leave a second one behind."""
+    def startWorkers(self, taskWorkers: int | Mapping[str, int] = 0, schedulerWorkers: int = 0):
+        """Start worker threads: `taskWorkers` on every task engine, or by the name of the engine, and
+        `schedulerWorkers` on every schedulers part. Refuses with VersionMismatch while a process of another
+        version is live. If it raises, none it started goes on."""
 
-        running = self._monitors.get(name)
+        workers = {name: taskWorkers for name in self.taskEngines} if isinstance(taskWorkers, int) else dict(taskWorkers)
+        unknown = workers.keys() - self.taskEngines.keys()
 
-        if running is not None and running.is_alive():
-            return
+        if unknown:
+            raise ValueError(f"there is no task engine {', '.join(sorted(unknown))}")
 
-        thread = threading.Thread(target=target, name=f"pymonque-{name}", daemon=True)
-        self._monitors[name] = thread
-        thread.start()
+        workers |= {name: schedulerWorkers for name, part in self._parts.items() if isinstance(part, schedulers)}
+        checkedIn, working = self.workerUid in self._keeper.held, len(self._threads)
 
-    def _heartbeat(self):
-        while not self._quit.wait(self.heartbeatInterval):
-            syncClock(self.db)      # clocks drift; a long-running worker keeps following the server's
+        try:
+            # checked in first, so that of two versions starting at once at least one sees the other
+            self.checkIn(workers)
+            self._refuseOtherVersions()
 
+            for engine in self.taskEngines.values():
+                engine.flagIncompatible()
+
+            for name, count in workers.items():
+                for number in range(count):
+                    thread = threading.Thread(target=self._work, args=(self._parts[name], self._stop), name=f"pymonque-{name}-{number}", daemon=True)
+                    thread.start()
+                    self._threads.append(thread)
+        except BaseException:
+            if not checkedIn or len(self._threads) > working:       # what was there before stays
+                self.stopWorkers(timeout=0)
+
+            raise
+
+    def _work(self, engine: tasks | schedulers, stop: threading.Event):
+        while not stop.is_set():
             try:
-                self.registry.beat(self._report())
-            except Exception:
-                logger.exception("worker heartbeat failed")
+                idle = engine.work() is None
+            except BaseException:       # the database is away, or anything else: a worker outlives it
+                logger.exception("%s: a worker failed, and goes on", engine.name)
+                idle = True
 
-    # --- is anyone keeping up ---
-
-    def backlog(self) -> dict[str, tuple[int, float]]:
-        """For each task engine: tasks due that nobody has picked up, and how long the oldest has waited."""
-
-        return {name: engine.backlog() for name, engine in self.taskEngines.items()}
-
-    def _checkBacklog(self):
-        """Say plainly, engine by engine, when work is due and nobody is free to take it."""
-
-        try:
-            backlog = self.backlog()
-            workers = self.taskWorkers()
-        except Exception:
-            logger.exception("backlog check failed")
-            return
-
-        for name, (due, waiting) in backlog.items():
-            if not due or waiting < self.backlogWarnAfter:
-                continue
-
-            if workers.get(name):
-                logger.warning(
-                    "%s: %d task(s) due, oldest waiting %.0fs, %d worker(s) on it across processes — "
-                    "not enough workers, or they are all on long tasks", name, due, waiting, workers[name]
-                )
-            else:
-                logger.warning(
-                    "%s: %d task(s) due, oldest waiting %.0fs, and no process runs workers on it",
-                    name, due, waiting
-                )
-
-    def _watchBacklog(self):
-        while not self._quit.wait(self.backlogInterval):
-            self._checkBacklog()
-
-    # --- threads a timeout could not stop ---
-
-    def abandoned(self) -> list:
-        """Calls that outlived their timeout and would not stop, on every task engine, oldest first."""
-
-        return sorted((each for engine in self.taskEngines.values() for each in engine.abandoned()), key=lambda each: each.since)
-
-    def _onAbandoned(self, engine: TaskEngine):
-        """A thread was abandoned: publish the count, and retire the process if it has too many."""
-
-        try:
-            self.registry.beat(self._report())
-        except Exception:
-            logger.exception("worker heartbeat failed")
-
-        abandoned = self.abandoned()
-
-        if self.retireAfter is None or len(abandoned) < self.retireAfter:
-            return
-
-        with self._retiring:
-            if self.retired:
-                return
-
-            self.retired = True
-
-        stuck = "\n".join(f"{each!r}, stuck at:\n{each.where()}" for each in abandoned)
-
-        logger.error(
-            "%d abandoned thread(s), at the limit of %d, so this process retires. Abandoned:\n%s",
-            len(abandoned), self.retireAfter, stuck
-        )
-        logger.error("no longer claiming, draining %d", sum(engine.workers.busy for engine in self.engines))
-
-        self.requestStop()
-
-    # --- shutting down ---
+            if idle:
+                stop.wait(self.pollInterval * random.uniform(0.9, 1.1))     # so that workers do not poll in step
 
     @property
     def running(self) -> bool:
-        return any(engine.workers.running for engine in self.engines)
-
-    @property
-    def stopping(self) -> bool:
-        return self._stopping
+        return any(thread.is_alive() for thread in self._threads)
 
     def requestStop(self):
-        """Stop claiming new work, without waiting for what is in flight.
+        """Claim nothing more, until stopWorkers(), which waits; this returns at once."""
 
-        The heartbeat goes on: work still finishing belongs to a live worker, and the version check must
-        go on seeing it. stopWorkers() ends it.
-        """
+        self._stop.set()
 
-        self._stopping = True
-
-        for engine in self.engines:
-            engine.workers.requestStop()
-
-    def stopWorkers(self, timeout: float | None = 30) -> bool:
-        """Stop claiming, let the work already claimed finish, then return.
-
-        Returns False if anything was still busy when `timeout` ran out. The threads are daemons, so
-        leaving the process then abandons them, as a kill would: their leases lapse, and the next worker
-        writes their tasks off.
-        """
+    def stopWorkers(self, timeout: float | None = None) -> bool:
+        """Claim nothing more, finish what is in flight, and check out. Returns False if `timeout` seconds
+        were not enough; the workers then still stop as they finish."""
 
         self.requestStop()
+        until = None if timeout is None else time.monotonic() + timeout
 
-        deadline = None if timeout is None else time.monotonic() + timeout
-        drained = True
+        for thread in self._threads:
+            thread.join(None if until is None else max(0, until - time.monotonic()))
 
-        for engine in self.engines:
-            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        self._threads = [thread for thread in self._threads if thread.is_alive()]
+        self._stop = threading.Event()      # workers can be started again, while those that still finish keep the old one
+        self.checkOut()
 
-            if not engine.workers.stop(remaining):
-                drained = False
+        if self._threads:
+            logger.warning("%d worker(s) did not finish in %gs", len(self._threads), timeout)
 
-        self._quit.set()
+        return not self._threads
 
-        # joined, so a startWorkers() straight after finds them gone and starts fresh ones, rather than
-        # trusting a heartbeat on its way out
-        for thread in self._monitors.values():
-            thread.join(1)
+    def _leaveBehind(self, thread: threading.Thread):
+        """A call outlived its timeout. With too many of them still running, this process retires."""
 
-        self.registry.deregister()
+        left = self._keeper.abandon(thread)
 
-        if not drained:
-            logger.warning("shutdown timed out with work still in flight")
-
-        return drained
-
-    def joinWorkers(self, timeout: float | None = None) -> bool:
-        """Block until the workers stop. Returns whether they have."""
-
-        deadline = None if timeout is None else time.monotonic() + timeout
-
-        for engine in self.engines:
-            for thread in engine.workers.threads:
-                thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
-
-        return not self.running
-
-    def handleSignals(self, signals: Sequence[int] = (signal.SIGINT, signal.SIGTERM)):
-        """Turn SIGINT and SIGTERM into a graceful shutdown: the first stops claiming and lets the work in
-        flight finish; a second exits at once.
-
-        Opt-in, because a host framework may want to own these. SIGKILL cannot be caught: the process
-        dies with its work in flight, and its leases lapse for the next worker to deal with.
-        """
-
-        def onSignal(signum, frame):
-            if self._stopping:
-                logger.warning("second signal (%s), exiting now", signum)
-                os._exit(128 + signum)
-
-            logger.info("signal %s: finishing the work in flight, not claiming more", signum)
+        if self.retireAfter is not None and left >= self.retireAfter:
+            logger.error("%d calls outlived their timeout and still run, so this process retires", left)
+            self.retired = True
             self.requestStop()
-
-        for each in signals:
-            # a second call must not record our own handler as the one to restore
-            self._previousHandlers.setdefault(each, signal.getsignal(each))
-            signal.signal(each, onSignal)
-
-    def restoreSignals(self):
-        for each, handler in self._previousHandlers.items():
-            signal.signal(each, handler)
-
-        self._previousHandlers.clear()
-
-    def run(self, taskWorkers: WorkerCounts = 0, schedulerWorkers: WorkerCounts = 0, timeout: float | None = 30) -> bool:
-        """Start workers, handle signals, and block until a signal — or retiring — stops them. Returns
-        whether the work in flight drained in `timeout`.
-
-            if __name__ == "__main__":
-                drained = app.run(taskWorkers=4, schedulerWorkers=1)
-                sys.exit(3 if app.retired else 0 if drained else 1)
-
-        `app.retired` says the process stopped itself for having too many abandoned threads, so its
-        supervisor can restart it. A run that would start no worker at all is refused, rather than
-        returning at once.
-        """
-
-        taskCounts = self._counts("taskWorkers", taskWorkers, self.taskEngines)
-        schedulerCounts = self._counts("schedulerWorkers", schedulerWorkers, self.schedulerEngines)
-
-        if not any(taskCounts.values()) and not any(schedulerCounts.values()):
-            raise ValueError(
-                "run() starts no workers: give taskWorkers and/or schedulerWorkers, e.g. "
-                "app.run(taskWorkers=4, schedulerWorkers=1). A process that only enqueues needs no run()."
-            )
-
-        self.handleSignals()
-        self.startWorkers(taskWorkers, schedulerWorkers)
-
-        try:
-            self.joinWorkers()
-        finally:
-            drained = self.stopWorkers(timeout)
-            self.restoreSignals()
-
-        if self.retired:
-            logger.error("retired with %d abandoned thread(s): exiting, for the supervisor to restart this process", len(self.abandoned()))
-
-        return drained
-
-    def __repr__(self) -> str:
-        # reached while the app is still being built, through a bound task's repr
-        return f"{type(self).__name__} ({self.db.name}, {getattr(self, 'fingerprint', 'being built')})"

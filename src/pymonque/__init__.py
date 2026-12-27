@@ -1,47 +1,32 @@
-"""pymonque: a typed MongoDB layer for an application, with work on top.
+"""pymonque: typed documents, tasks, schedulers and piles over MongoDB, declared in one class.
 
-Declare an app's collections, task engines, scheduler engines and piles in one BaseApp subclass;
-see README.md and docs/reference.md.
+See README.md and docs/reference.md.
 """
 
-from . import exceptions
-from .app import BaseApp
-from .calls import CallSpec, FuncSpec, Functions
-from .declarations import collection, pile, schedulers, task, tasks
-from .distributions import BaseDistributions, DistributionEngine
-from .documents import CollectionEngine, Document, syncClock, utc_now
-from .migrations import upgradeFrom2
-from .piles import Item, PileEngine, Work
-from .schedulers import Scheduler, SchedulerEngine
-from .settings import AppDefaults, TaskLimits
-from .tasks import Task, TaskEngine, TaskFactory
+from .app import BaseApp, VersionMismatch
+from .calls import CallSpec
+from .distributions import BaseDistributions
+from .documents import Document, UtcDatetime, collection, utc_now
+from .piles import Item, pile
+from .schedulers import Scheduler, schedulers
+from .tasks import Task, TaskFactory, current_task, task, tasks
 
 __all__ = [
-    "AppDefaults",
     "BaseApp",
     "BaseDistributions",
     "CallSpec",
-    "CollectionEngine",
-    "DistributionEngine",
     "Document",
-    "FuncSpec",
-    "Functions",
     "Item",
-    "PileEngine",
     "Scheduler",
-    "SchedulerEngine",
     "Task",
-    "TaskEngine",
     "TaskFactory",
-    "TaskLimits",
-    "Work",
+    "UtcDatetime",
+    "VersionMismatch",
     "collection",
-    "exceptions",
+    "current_task",
     "pile",
     "schedulers",
-    "syncClock",
     "task",
     "tasks",
-    "upgradeFrom2",
     "utc_now",
 ]

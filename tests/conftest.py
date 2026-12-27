@@ -1,32 +1,26 @@
-"""Shared fixtures.
-
-Every test gets a fresh in-memory MongoDB, so nothing leaks between tests. The engine fixtures build
-each engine the way an app will, from what the app resolves for it.
-"""
+"""Shared fixtures. Every test gets an empty database: in memory (mongomock), or on the server that
+PYMONQUE_MONGO_URL names, such as the one scripts/test-mongo.sh starts."""
 
 import os
 import threading
+from collections import OrderedDict
 
+import bson
+import pymongo
 import pytest
 from mongomock import MongoClient
 from mongomock.collection import Collection
+from pymongo.errors import DocumentTooLarge
 
-from pymonque import PileEngine, Scheduler, SchedulerEngine, Task, TaskEngine, TaskLimits
-from pymonque.settings import PileSettings, SchedulerEngineSettings, TaskEngineSettings
-from pymonque.tasks import taskFunctions
 
+REAL_MONGO = os.environ.get("PYMONQUE_MONGO_URL")
 
 _findAndModify = threading.Lock()
 
 
 @pytest.fixture(autouse=True)
 def atomicFindAndModify(monkeypatch):
-    """Make mongomock's find_one_and_update atomic, as MongoDB's is.
-
-    mongomock finds the document, then updates it by _id alone, so two threads can both take the same
-    one. A claim is built on MongoDB's guarantee; without this, a test of claims across threads would
-    test mongomock instead.
-    """
+    """MongoDB finds and updates in one step, which claims are built on; mongomock in two."""
 
     original = Collection._find_and_modify
 
@@ -39,143 +33,70 @@ def atomicFindAndModify(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def partialUniqueIndexes(monkeypatch):
-    """Make mongomock build a partial unique index as MongoDB does.
-
-    mongomock checks the documents already there against a new unique index without its
-    partialFilterExpression — though it applies it to every later write — so a collection holding
-    finished tasks, whose activeKey is cleared, could not get the index a task engine creates.
-    """
+    """mongomock checks the documents already there against a new unique index without its
+    partialFilterExpression, so finished tasks, whose activeKey is None, would clash. Here it checks none."""
 
     original = Collection.create_index
 
     def create_index(self, keys, **kwargs):
-        partial = kwargs.get("partialFilterExpression")
-
-        if not (kwargs.get("unique") and partial is not None):
+        if "partialFilterExpression" not in kwargs:
             return original(self, keys, **kwargs)
 
-        store = self._store
-        everything = store._documents
-        covered = {each["_id"] for each in self.find(partial, {"_id": 1})}
-        store._documents = type(everything)((key, doc) for key, doc in everything.items() if key in covered)
+        documents, self._store._documents = self._store._documents, OrderedDict()
 
         try:
             return original(self, keys, **kwargs)
         finally:
-            store._documents = everything
+            self._store._documents = documents
 
     monkeypatch.setattr(Collection, "create_index", create_index)
 
 
 @pytest.fixture(autouse=True)
-def hostClock(monkeypatch):
-    """Every test starts on this host's own clock: the server-clock offset is per process, and a test
-    that moves it must not move it for the next."""
+def updatesThatFailWhole(monkeypatch):
+    """mongomock has set half the fields by the time it finds one it cannot store, and takes any size."""
 
-    from pymonque import documents
+    original = Collection._update
 
-    monkeypatch.setattr(documents, "_serverOffset", documents.timedelta(0))
+    def update(self, where, change, *args, **kwargs):
+        if len(bson.encode({"change": change})) > 16 * 1024 * 1024:
+            raise DocumentTooLarge("larger than 16 MB")
 
+        return original(self, where, change, *args, **kwargs)
 
-# PYMONQUE_MONGO_URL=mongodb://… runs every test against a real MongoDB instead of mongomock — see
-# scripts/test-mongo.sh, which starts one in Docker. Each test starts on an empty database.
-REAL_MONGO = os.environ.get("PYMONQUE_MONGO_URL")
+    monkeypatch.setattr(Collection, "_update", update)
 
 
 @pytest.fixture(scope="session")
-def realClient():
+def client():
     if not REAL_MONGO:
         yield None
         return
 
-    import pymongo
-
-    client = pymongo.MongoClient(REAL_MONGO, serverSelectionTimeoutMS=5000)
-    client.admin.command("ping")
-
-    yield client
-
-    client.close()
+    with pymongo.MongoClient(REAL_MONGO, serverSelectionTimeoutMS=5000) as real:
+        yield real
 
 
 @pytest.fixture
-def db(realClient):
-    if realClient is None:
-        return MongoClient()["pymonque_test"]
+def db(client):
+    if client:
+        client.drop_database("pymonque_test")
 
-    # one database, emptied before each test: a new one per test would open files faster than the
-    # server closes those of the dropped ones
-    realClient.drop_database("pymonque_test")
-
-    return realClient["pymonque_test"]
+    return (client or MongoClient())["pymonque_test"]
 
 
 @pytest.fixture
-def taskEngine(db):
-    """Build a task engine from its tasks, every task's limits — none, unless given — and its lease."""
+def make(db):
+    """Build an app on the test's database, and stop it when the test is over."""
 
-    def build(functions=None, model=Task, *, name="task", collection=None, leaseSeconds=300, limits=None, **kwargs):
-        functions = functions or {}
+    made = []
 
-        return TaskEngine(
-            db[collection or f"pymonque_task_{name}"],
-            model,
-            name=name,
-            functions=taskFunctions(functions),
-            settings=TaskEngineSettings(leaseSeconds=leaseSeconds),
-            limits=limits if limits is not None else {task: TaskLimits() for task in functions},
-            **kwargs,
-        )
+    def build(cls, db=db, **settings):
+        made.append(cls(db, **{"pollInterval": 0.02, **settings}))
 
-    return build
+        return made[-1]
 
+    yield build
 
-@pytest.fixture
-def pileEngine(db):
-    """Build a pile engine from its payload model — none takes any dict — and its settings."""
-
-    def build(model=None, *, name="jobs", collection=None, maxAttempts=1, leaseSeconds=300, **kwargs):
-        return PileEngine(
-            db[collection or f"pymonque_pile_{name}"],
-            model,
-            name=name,
-            settings=PileSettings(maxAttempts=maxAttempts, leaseSeconds=leaseSeconds),
-            **kwargs,
-        )
-
-    return build
-
-
-@pytest.fixture
-def schedulerEngine(db):
-    """Build a scheduler engine from its model and settings, emitting into the task engine it is given."""
-
-    def build(model=Scheduler, *, tasks, name="scheduler", collection=None, missed="once", leaseSeconds=300, **kwargs):
-        return SchedulerEngine(
-            db[collection or f"pymonque_scheduler_{name}"],
-            model,
-            name=name,
-            tasks=tasks,
-            settings=SchedulerEngineSettings(missed=missed, leaseSeconds=leaseSeconds),
-            **kwargs,
-        )
-
-    return build
-
-
-@pytest.fixture
-def stopAfter():
-    """Stop every app a test started, so its threads do not go on logging into later tests."""
-
-    started = []
-
-    def register(app):
-        started.append(app)
-
-        return app
-
-    yield register
-
-    for app in started:
+    for app in made:
         app.stopWorkers(timeout=5)
-        app.restoreSignals()

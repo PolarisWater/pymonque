@@ -1,192 +1,210 @@
-"""Claims in any collection: taking the document whose lease ran out first, writing only under the
-claim that holds a document, and renewing held leases in the background until the work ends."""
+"""What tasks and items share: one holder at a time, a lease kept for as long as the work takes, what a dead
+worker held, and a database that is away."""
 
+import threading
 import time
-from datetime import timedelta
 
 import pytest
+from pymongo import ReadPreference, WriteConcern
+from pymongo.errors import AutoReconnect
 
-from pymonque import utc_now
-from pymonque.claims import Leases, claimNext, writeClaimed
+from pymonque import BaseApp, Document, collection, pile, task
 
-from tests.helpers import waitFor
+from tests.helpers import ago, away, inThreads, run, waitFor, workerDied
+
+
+holding = threading.Event()
+goOn = threading.Event()
+
+
+class App(BaseApp):
+    leaseSeconds = 1
+
+    notes = collection(Document)
+    jobs = pile()
+
+    @task
+    def count(self, n: int):
+        self.ran.append(n)
+
+    @task
+    def hold(self) -> str:
+        with self.jobs.work():
+            holding.set()
+            goOn.wait(10)
+
+        return "kept"
+
+    @task(timeout=0.3)
+    def holdTooLong(self):
+        self.hold()
+
+    @task(timeout=0.3)
+    def drainSlowly(self):
+        for _ in range(2):
+            with self.jobs.work() as item:
+                goOn.wait(10)
+                self.ran.append(item and item.data["n"])
 
 
 @pytest.fixture
-def jobs(db):
-    return db["jobs"]
+def app(make):
+    holding.clear()
+    goOn.clear()
+    app = make(App)
+    app.ran = []
+    yield app
+    goOn.set()
 
 
-def add(jobs, uid, leaseUntil=None, **fields):
-    jobs.insert_one({"uid": uid, "status": "pending", "leaseUntil": leaseUntil or utc_now() - timedelta(seconds=1), **fields})
+@pytest.fixture
+def working(app):
+    """A task that holds an item, in a thread of its own."""
 
+    item, task = app.jobs.add(n=1), app.task.schedule(App.hold())
+    worker = threading.Thread(target=app.task.work)
+    worker.start()
+    assert holding.wait(5)
 
-def lapse(jobs, uid):
-    jobs.update_one({"uid": uid}, {"$set": {"leaseUntil": utc_now() - timedelta(seconds=1)}})
+    def finish():
+        goOn.set()
+        worker.join()
 
+        return app.task.get(task.uid), app.jobs.get(item.uid)
 
-def claim(jobs, leaseSeconds=60, **kwargs):
-    return claimNext(jobs, {}, leaseSeconds=leaseSeconds, **kwargs)
+    return finish
 
 
-# --- claiming ---
+def test_nothing_is_worked_twice(app):
+    app.jobs.addMany([{"n": n} for n in range(60)])
 
-def test_a_claim_takes_the_document_whose_lease_ran_out_first(jobs):
-    now = utc_now()
-    add(jobs, "recent", now - timedelta(minutes=1))
-    add(jobs, "oldest", now - timedelta(hours=1))
+    for n in range(60, 120):
+        app.task.schedule(App.count(n=n))
 
-    assert claim(jobs).after["uid"] == "oldest"
+    def drain():
+        while app.task.work():
+            pass
 
+        while item := app.jobs.claim():
+            app.ran.append(item.data["n"])
+            item.done()
 
-def test_a_live_lease_is_left_alone(jobs):
-    add(jobs, "held", utc_now() + timedelta(minutes=5))
+    inThreads(6, drain)
+    assert sorted(app.ran) == list(range(120))
 
-    assert claim(jobs) is None
 
+def test_work_is_held_for_as_long_as_it_takes(app, working):
+    until = time.monotonic() + 2.2      # two leases
 
-def test_a_claim_takes_only_what_matches(jobs):
-    add(jobs, "finished", status="done")
+    while time.monotonic() < until:
+        assert app.task.work() is app.jobs.claim() is None      # one whose lease ran out would be given up here
+        time.sleep(0.1)
 
-    assert claimNext(jobs, {"status": "pending"}, leaseSeconds=60) is None
+    assert [each.status for each in working()] == ["done", "done"]
 
 
-def test_a_claim_stores_its_claimId_and_its_lease(jobs):
-    add(jobs, "a")
-    taken = claim(jobs, leaseSeconds=60)
-    stored = jobs.find_one({"uid": "a"})
+def test_an_item_held_by_a_call_that_was_given_up_is_let_go(app):
+    app.jobs.add(n=1)
 
-    assert stored["claimId"] == taken.claimId
-    assert timedelta(seconds=59) < stored["leaseUntil"] - utc_now() <= timedelta(seconds=60)
+    assert run(app, App.holdTooLong()).status == "timeout"
+    assert app.jobs.claim() is None         # its lease has yet to run out
+    assert waitFor(lambda: app.jobs.claim() or app.jobs.count(status="failed"))
 
 
-def test_every_claim_gets_its_own_claimId(jobs):
-    add(jobs, "a")
-    first = claim(jobs)
-    lapse(jobs, "a")
+def test_leases_are_renewed_by_a_thread_that_ends_with_the_work(working):
+    def keepers():
+        return [each for each in threading.enumerate() if each.name == "pymonque-keeper"]
 
-    assert claim(jobs).claimId != first.claimId
+    assert keepers()
+    working()
+    assert waitFor(lambda: not keepers())
 
 
-def test_a_claim_shows_the_document_as_it_found_it_and_as_it_left_it(jobs):
-    add(jobs, "a", status="running", tries=2)
-    taken = claim(jobs, fields={"status": "running"}, inc={"tries": 1})
+def test_a_task_whose_worker_died_fails_and_is_not_run_again(app, caplog):
+    task = app.task.schedule(App.count(n=1), key="k")
+    workerDied(app.task, task.uid)
 
-    assert (taken.before["tries"], taken.after["tries"]) == (2, 3)
-    assert taken.before["status"] == "running"
-    assert jobs.find_one({"uid": "a"})["tries"] == 3
+    assert (app.task.work(), app.ran) == (None, [])
+    assert (app.task.get(task.uid).status, app.task.get(task.uid).activeKey) == ("failed", None)
+    assert "died" in app.task.get(task.uid).error and "1 failed" in caplog.text
 
 
-# --- writing under a claim ---
+def lapsed(app):
+    for part in app.task, app.jobs:
+        part.collection.update_many({}, {"$set": {"leaseUntil": ago(seconds=1)}})
 
-def test_only_the_claim_holding_a_document_writes_to_it(jobs):
-    add(jobs, "a")
-    first = claim(jobs)
-    lapse(jobs, "a")
-    second = claim(jobs)
 
-    assert writeClaimed(jobs, "a", first.claimId, {"status": "done"}) is False
-    assert writeClaimed(jobs, "a", second.claimId, {"status": "done"}) is True
-    assert jobs.find_one({"uid": "a"})["status"] == "done"
+def test_an_ending_after_the_claim_was_lost_is_not_recorded(app, make, working, caplog):
+    lapsed(app)
 
+    assert make(App).task.cancelMany() == 1         # to another process, this one looks dead
+    assert working()[0].status == "canceled"
+    assert "not recorded" in caplog.text
 
-def test_an_outcome_lets_the_document_go_so_no_second_one_lands(jobs):
-    add(jobs, "a")
-    taken = claim(jobs)
 
-    assert writeClaimed(jobs, "a", taken.claimId, {"status": "done"}) is True
-    assert jobs.find_one({"uid": "a"})["claimId"] is None
-    assert writeClaimed(jobs, "a", taken.claimId, {"status": "failed"}) is False
+def test_a_process_that_was_suspended_does_not_give_up_its_own_work(app, working):
+    lapsed(app)
 
+    assert app.task.work() is app.jobs.claim() is None and app.task.cancelMany() == 0
+    assert [each.status for each in working()] == ["done", "done"]
 
-def test_nothing_is_written_under_no_claim(jobs):
-    add(jobs, "a")
 
-    with pytest.raises(ValueError, match="no claim"):
-        writeClaimed(jobs, "a", None, {"status": "done"})
+def test_a_call_that_was_given_up_gets_nothing_more(app):
+    app.jobs.addMany([{"n": 1}, {"n": 2}])
+    app.task.schedule(App.drainSlowly())
 
+    assert app.task.work().status == "timeout"
+    goOn.set()
+    assert waitFor(lambda: app.ran == [1, None])
+    assert app.jobs.claim().data == {"n": 2}
 
-# --- leases ---
 
-def test_renewing_pushes_out_the_lease_of_a_held_claim(jobs):
-    add(jobs, "a")
-    taken = claim(jobs, leaseSeconds=1)
-    leases = Leases(jobs, 600, name="jobs")
+def test_an_ending_waits_for_the_database_but_no_longer_than_a_lease(app, monkeypatch):
+    app.jobs.addMany([{"n": 1}, {"n": 2}])
+    kept, lost = app.jobs.claim(), app.jobs.claim()
+    away(monkeypatch, app.jobs.collection, "update_one", times=1)
+    assert kept.done("kept") is True
+    assert app.jobs.get(kept.uid).result == "kept"
 
-    with leases.holding("a", taken.claimId):
-        assert leases.renew() == 1
+    away(monkeypatch, app.jobs.collection, "update_one", times=9)
 
-    assert jobs.find_one({"uid": "a"})["leaseUntil"] > utc_now() + timedelta(seconds=500)
+    with pytest.raises(AutoReconnect):
+        lost.done()
 
 
-def test_renewal_skips_a_document_another_worker_took(jobs):
-    add(jobs, "a")
-    first = claim(jobs)
-    lapse(jobs, "a")
-    second = claim(jobs, leaseSeconds=60)
-    leases = Leases(jobs, 600, name="jobs")
+def test_an_ending_that_was_written_though_the_reply_was_lost_counts(app, monkeypatch):
+    app.jobs.add(n=1)
+    item = app.jobs.claim()
+    update_one = app.jobs.collection.update_one
+    lost = [AutoReconnect("the reply was lost")]
 
-    with leases.holding("a", first.claimId):
-        assert leases.renew() == 0
+    def written(*args):
+        update_one(*args)
 
-    stored = jobs.find_one({"uid": "a"})
+        if lost:
+            raise lost.pop()
 
-    assert stored["claimId"] == second.claimId
-    assert stored["leaseUntil"] < utc_now() + timedelta(seconds=61)
+        return update_one(*args)
 
+    monkeypatch.setattr(app.jobs.collection, "update_one", written)
+    assert item.done("kept") is True
 
-def test_renewal_never_overwrites_an_outcome(jobs):
-    add(jobs, "a")
-    taken = claim(jobs)
-    leases = Leases(jobs, 600, name="jobs")
 
-    with leases.holding("a", taken.claimId):
-        writeClaimed(jobs, "a", taken.claimId, {"status": "done"})
-        ended = jobs.find_one({"uid": "a"})
+def test_a_lease_that_could_not_be_renewed_is_tried_again(app, monkeypatch, caplog):
+    app.jobs.add(n=1)
 
-        assert leases.renew() == 0
+    with app.jobs.work() as item:
+        away(monkeypatch, app.jobs.collection, "update_one", times=1)
+        assert waitFor(lambda: app.jobs.get(item.uid).leaseUntil > item.leaseUntil)
 
-    assert jobs.find_one({"uid": "a"}) == ended
+    assert "not renewed" in caplog.text
 
 
-def test_a_held_claim_is_renewed_in_the_background(jobs):
-    add(jobs, "a")
-    taken = claim(jobs, leaseSeconds=0.3)
-    leases = Leases(jobs, 0.3, name="jobs")
+def test_claims_are_written_by_majority_and_read_from_the_primary(make, db):
+    loose = db.client.get_database(db.name, write_concern=WriteConcern(1), read_preference=ReadPreference.SECONDARY_PREFERRED)
+    app = make(App, loose)
 
-    with leases.holding("a", taken.claimId):
-        time.sleep(0.7)     # more than two leases, so only renewal keeps it
+    for part in app.task, app.jobs, app.registry:       # of two versions starting at once, one must see the other
+        assert (part.collection.write_concern, part.collection.read_preference) == (WriteConcern("majority"), ReadPreference.PRIMARY)
 
-        assert jobs.find_one({"uid": "a"})["leaseUntil"] > utc_now()
-        assert claim(jobs) is None
-
-
-def test_the_renewing_thread_ends_with_the_last_claim_let_go(jobs):
-    leases = Leases(jobs, 600, name="jobs")
-    leases.hold("a", "claim-a")
-    leases.hold("b", "claim-b")
-    leases.release("claim-a")
-
-    assert leases.renewing
-
-    leases.release("claim-b")
-
-    assert waitFor(lambda: not leases.renewing, timeout=1)     # at once, not an interval of 200s later
-    assert leases.renew() == 0
-
-
-def test_a_claim_held_after_the_thread_ended_is_renewed_again(jobs):
-    leases = Leases(jobs, 0.3, name="jobs")
-
-    with leases.holding("x", "an-earlier-claim"):
-        pass
-
-    assert waitFor(lambda: not leases.renewing, timeout=1)
-
-    add(jobs, "a")
-    taken = claim(jobs, leaseSeconds=0.3)
-
-    with leases.holding("a", taken.claimId):
-        time.sleep(0.7)
-
-        assert jobs.find_one({"uid": "a"})["leaseUntil"] > utc_now()
+    assert app.notes.collection.write_concern == WriteConcern(1)        # yours stay as you gave them
